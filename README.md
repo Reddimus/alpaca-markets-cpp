@@ -112,5 +112,5 @@ a failed parse; partial output is not a usable result.
 Examples in build/examples read account information, market status, and
 latest quotes. Default tests use fixtures and a local HTTP server with
 dummy credentials; they do not place orders or require a live account.
-See [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and
-[SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASING.md](RELEASING.md),
+[CHANGELOG.md](CHANGELOG.md), and [SECURITY.md](SECURITY.md).
