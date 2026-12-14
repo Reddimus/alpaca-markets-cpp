@@ -1,9 +1,13 @@
 #include <alpaca/markets/config.hpp>
 
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace alpaca::markets {
 
@@ -40,16 +44,34 @@ std::string deriveStreamURL(const std::string& base_url) {
     return "wss://" + extractHostname(base_url) + "/stream";
 }
 
-const char* readEnv(const std::string& primary, const std::string& fallback) {
-    if (!primary.empty()) {
-        if (const char* value = std::getenv(primary.c_str()); value != nullptr) {
-            return value;
-        }
+std::optional<std::string> readEnvVar(const char* name) {
+    if (name == nullptr || *name == '\0') {
+        return std::nullopt;
     }
-    if (!fallback.empty()) {
-        return std::getenv(fallback.c_str());
+#if defined(_WIN32)
+    char* raw = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) != 0 || raw == nullptr) {
+        return std::nullopt;
     }
-    return nullptr;
+    struct FreeDeleter {
+        void operator()(char* ptr) const noexcept { std::free(ptr); }
+    };
+    std::unique_ptr<char, FreeDeleter> owned(raw);
+    return std::string(owned.get());
+#else
+    if (const char* value = std::getenv(name); value != nullptr) {
+        return std::string(value);
+    }
+    return std::nullopt;
+#endif
+}
+
+std::optional<std::string> readEnv(const std::string& primary, const std::string& fallback) {
+    if (std::optional<std::string> value = readEnvVar(primary.c_str()); value.has_value()) {
+        return value;
+    }
+    return readEnvVar(fallback.c_str());
 }
 
 }  // namespace
@@ -57,45 +79,50 @@ const char* readEnv(const std::string& primary, const std::string& fallback) {
 Status Environment::parse() {
     const char* error_suffix = " environment variable not set";
 
-    if (const char* key = readEnv("ALPACA_MARKETS_KEY_ID", api_key_id_env_var_); key != nullptr) {
-        api_key_id_ = std::string(key);
+    if (std::optional<std::string> key = readEnv("ALPACA_MARKETS_KEY_ID", api_key_id_env_var_); key.has_value()) {
+        api_key_id_ = std::move(*key);
     } else {
         return {1, api_key_id_env_var_ + error_suffix};
     }
 
-    if (const char* secret = readEnv("ALPACA_MARKETS_SECRET_KEY", api_secret_key_env_var_); secret != nullptr) {
-        api_secret_key_ = std::string(secret);
+    if (std::optional<std::string> secret = readEnv("ALPACA_MARKETS_SECRET_KEY", api_secret_key_env_var_);
+        secret.has_value()) {
+        api_secret_key_ = std::move(*secret);
     } else {
         return {1, api_secret_key_env_var_ + error_suffix};
     }
 
-    if (const char* trading = readEnv("ALPACA_MARKETS_TRADING_URL", trading_base_url_env_var_); trading != nullptr) {
-        trading_base_url_ = ensureHttpsScheme(std::string(trading));
+    if (std::optional<std::string> trading = readEnv("ALPACA_MARKETS_TRADING_URL", trading_base_url_env_var_);
+        trading.has_value()) {
+        trading_base_url_ = ensureHttpsScheme(*trading);
     } else {
         std::cerr << "Warning: " << trading_base_url_env_var_ << " not set, defaulting to paper trading URL\n";
         trading_base_url_ = kTradingBaseURLPaper;
     }
 
-    if (const char* data = readEnv("ALPACA_MARKETS_DATA_URL", data_base_url_env_var_); data != nullptr) {
-        data_base_url_ = ensureHttpsScheme(std::string(data));
+    if (std::optional<std::string> data = readEnv("ALPACA_MARKETS_DATA_URL", data_base_url_env_var_);
+        data.has_value()) {
+        data_base_url_ = ensureHttpsScheme(*data);
     } else {
         data_base_url_ = kDataBaseURL;
     }
 
-    if (const char* broker = std::getenv("ALPACA_MARKETS_BROKER_URL"); broker != nullptr) {
-        broker_base_url_ = ensureHttpsScheme(std::string(broker));
+    if (std::optional<std::string> broker = readEnvVar("ALPACA_MARKETS_BROKER_URL"); broker.has_value()) {
+        broker_base_url_ = ensureHttpsScheme(*broker);
     } else {
         broker_base_url_ = kBrokerBaseURLSandbox;
     }
 
-    if (const char* stream = readEnv(trading_stream_url_env_var_, "ALPACA_MARKETS_STREAM_URL"); stream != nullptr) {
-        trading_stream_url_ = std::string(stream);
+    if (std::optional<std::string> stream = readEnv(trading_stream_url_env_var_, "ALPACA_MARKETS_STREAM_URL");
+        stream.has_value()) {
+        trading_stream_url_ = std::move(*stream);
     } else {
         trading_stream_url_ = deriveStreamURL(trading_base_url_);
     }
 
-    if (const char* data_stream = std::getenv("ALPACA_MARKETS_DATA_STREAM_URL"); data_stream != nullptr) {
-        data_stream_url_ = std::string(data_stream);
+    if (std::optional<std::string> data_stream = readEnvVar("ALPACA_MARKETS_DATA_STREAM_URL");
+        data_stream.has_value()) {
+        data_stream_url_ = std::move(*data_stream);
     } else {
         data_stream_url_ = kMarketDataStreamURLIEX;
     }
