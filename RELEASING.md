@@ -67,8 +67,8 @@ spots do not accumulate across releases.
 
 5. Populate the published `vX.Y.Z` source tarball SHA-256/SHA-512 checksums in
    `Formula/alpaca-markets-cpp.rb`, `ports/alpaca-markets-cpp/portfile.cmake`, and
-   `versions/a-/alpaca-markets-cpp.json` via a follow-up pull request, and
-   dispatch `.github/workflows/docs.yml` on tag `vX.Y.Z` (`gh workflow run docs.yml --ref vX.Y.Z`)
-   so GitHub Pages publishes the tagged API reference.
+   `versions/a-/alpaca-markets-cpp.json` via a follow-up pull request. Merging to
+   `main` (or running `gh workflow run docs.yml --ref main`) publishes the
+   API reference to GitHub Pages.
 6. Verify `.github/workflows/release.yml` publishes the GitHub Release with the
    expected notes.
