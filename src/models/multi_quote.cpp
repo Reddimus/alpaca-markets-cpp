@@ -1,33 +1,23 @@
 #include <alpaca/markets/multi_quote.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status MultiQuotes::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("multi quotes");
+namespace json_detail {
 
-    // Parse quotes map
-    glz::generic_u64::object_t::const_iterator quotes_it = node.find("quotes");
-    if (quotes_it != node.end() && quotes_it->second.is_object()) {
-        for (const auto& [symbol, value] : quotes_it->second.get_object()) {
-            std::vector<Quote> symbol_quotes;
-            if (value.is_array()) {
-                for (const glz::generic_u64& item : value.get_array()) {
-                    Quote quote;
-                    if (Status status = quote.fromJSON(json_detail::write(item)); !status.ok()) {
-                        return status;
-                    }
-                    symbol_quotes.push_back(quote);
-                }
-            }
-            quotes[symbol] = symbol_quotes;
-        }
+Status parseObject(const glz::generic_u64::object_t& node, MultiQuotes& out) {
+    if (Status s = parseSymbolVectorMap(node, "quotes", "quote", out.quotes); !s.ok()) {
+        return s;
     }
-
-    PARSE_STRING(next_page_token, "next_page_token");
-
+    PARSE_STRING(out.next_page_token, "next_page_token");
     return Status();
+}
+
+}  // namespace json_detail
+
+Status MultiQuotes::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "multi quotes", *this);
 }
 
 }  // namespace alpaca::markets

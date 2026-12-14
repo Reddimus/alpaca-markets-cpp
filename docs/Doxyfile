@@ -1,0 +1,26 @@
+# API reference for `make docs` (Doxygen 1.18+). Paths are relative to the repository root.
+
+PROJECT_NAME           = alpaca-markets-cpp
+PROJECT_NUMBER         = $(ALPACA_DOCS_VERSION)
+PROJECT_BRIEF          = "C++23 SDK for Alpaca Trading v2, Market Data v2, Crypto v1beta3, and TLS WebSocket Streaming"
+OUTPUT_DIRECTORY       = build-docs
+INPUT                  = README.md ARCHITECTURE.md CONTRIBUTING.md CODE_OF_CONDUCT.md CHANGELOG.md RELEASING.md SECURITY.md include/alpaca
+RECURSIVE              = YES
+USE_MDFILE_AS_MAINPAGE = README.md
+IMAGE_PATH             = docs/assets
+HTML_EXTRA_FILES       = docs/assets/architecture.svg docs/assets/keepalive-ws-flow.svg docs/assets/demo.gif
+EXAMPLE_PATH           = examples
+STRIP_FROM_PATH        = . include
+STRIP_FROM_INC_PATH    = include
+JAVADOC_AUTOBRIEF      = YES
+DISTRIBUTE_GROUP_DOC   = YES
+MARKDOWN_SUPPORT       = YES
+AUTOLINK_SUPPORT       = YES
+
+EXTRACT_ALL            = NO
+WARN_IF_UNDOCUMENTED   = YES
+WARN_AS_ERROR          = FAIL_ON_WARNINGS
+
+QUIET                  = YES
+HAVE_DOT               = NO
+GENERATE_LATEX         = NO

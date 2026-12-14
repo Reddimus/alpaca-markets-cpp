@@ -10,46 +10,26 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing a market snapshot for a symbol.
- *
- * Contains the latest trade, quote, minute bar, daily bar, and previous daily bar.
- */
+/// Stock market snapshot combining latest trade, quote, and OHLCV bars.
 class Snapshot {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Snapshot.
     Status fromJSON(const std::string& json);
 
-public:
-    Trade latest_trade;
-    Quote latest_quote;
-    Bar minute_bar;
-    Bar daily_bar;
-    Bar prev_daily_bar;
+    Trade latest_trade;  ///< Latest trade (`"latestTrade"`).
+    Quote latest_quote;  ///< Latest quote (`"latestQuote"`).
+    Bar minute_bar;      ///< Latest minute bar (`"minuteBar"`).
+    Bar daily_bar;       ///< Current daily bar (`"dailyBar"`).
+    Bar prev_daily_bar;  ///< Previous daily bar (`"prevDailyBar"`).
 };
 
-/**
- * @brief Response containing snapshots for multiple symbols
- */
+/// Multi-symbol snapshots envelope.
 class Snapshots {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Snapshots envelope.
     Status fromJSON(const std::string& json);
 
-public:
-    std::map<std::string, Snapshot> snapshots;
+    std::map<std::string, Snapshot> snapshots;  ///< Snapshots keyed by symbol.
 };
 
 }  // namespace alpaca::markets

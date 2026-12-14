@@ -8,25 +8,14 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing multi-symbol historical quotes with pagination.
- *
- * Used for batch retrieval of historical quotes across multiple symbols.
- */
+/// Multi-symbol paginated historical quotes response.
 class MultiQuotes {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this MultiQuotes envelope.
     Status fromJSON(const std::string& json);
 
-public:
-    std::map<std::string, std::vector<Quote>> quotes;  // Symbol -> Quotes
-    std::string next_page_token;                       // Pagination token
+    std::map<std::string, std::vector<Quote>> quotes;  ///< Quotes keyed by symbol.
+    std::string next_page_token;                       ///< Continuation token for pagination.
 };
 
 }  // namespace alpaca::markets

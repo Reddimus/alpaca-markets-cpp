@@ -1,6 +1,6 @@
 #include <alpaca/markets/asset.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
@@ -15,23 +15,28 @@ std::string assetClassToString(AssetClass asset_class) {
     }
 }
 
-Status Asset::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("asset");
+namespace json_detail {
 
-    PARSE_STRING(asset_class, "class");
-    PARSE_BOOL(easy_to_borrow, "easy_to_borrow");
-    PARSE_STRING(exchange, "exchange");
-    PARSE_STRING(id, "id");
-    PARSE_BOOL(marginable, "marginable");
-    PARSE_BOOL(shortable, "shortable");
-    PARSE_STRING(status, "status");
-    PARSE_STRING(symbol, "symbol");
-    PARSE_BOOL(tradable, "tradable");
-    PARSE_BOOL(fractionable, "fractionable");
-    PARSE_STRING(name, "name");
-    PARSE_UINT(maintenance_margin_requirement, "maintenance_margin_requirement");
-
+Status parseObject(const glz::generic_u64::object_t& node, Asset& out) {
+    PARSE_STRING(out.asset_class, "class");
+    PARSE_BOOL(out.easy_to_borrow, "easy_to_borrow");
+    PARSE_STRING(out.exchange, "exchange");
+    PARSE_STRING(out.id, "id");
+    PARSE_BOOL(out.marginable, "marginable");
+    PARSE_BOOL(out.shortable, "shortable");
+    PARSE_STRING(out.status, "status");
+    PARSE_STRING(out.symbol, "symbol");
+    PARSE_BOOL(out.tradable, "tradable");
+    PARSE_BOOL(out.fractionable, "fractionable");
+    PARSE_STRING(out.name, "name");
+    PARSE_UINT(out.maintenance_margin_requirement, "maintenance_margin_requirement");
     return Status();
+}
+
+}  // namespace json_detail
+
+Status Asset::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "asset", *this);
 }
 
 }  // namespace alpaca::markets

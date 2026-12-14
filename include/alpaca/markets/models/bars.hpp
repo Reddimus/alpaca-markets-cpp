@@ -9,50 +9,30 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing an Alpaca bar (OHLCV data).
- *
- * Updated for Market Data API v2 response format.
- */
+/// Market Data v2 OHLCV bar record.
 class Bar {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Bar.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string timestamp;     // v2 uses ISO 8601 timestamp string "t"
-    double open_price = 0.0;   // "o"
-    double high_price = 0.0;   // "h"
-    double low_price = 0.0;    // "l"
-    double close_price = 0.0;  // "c"
-    double volume = 0.0;       // "v"
-    uint64_t trade_count = 0;  // "n" (number of trades)
-    double vwap = 0.0;         // "vw" (volume weighted average price)
+    std::string timestamp;     ///< RFC3339 bar timestamp (`"t"`).
+    double open_price = 0.0;   ///< Opening price (`"o"`).
+    double high_price = 0.0;   ///< High price (`"h"`).
+    double low_price = 0.0;    ///< Low price (`"l"`).
+    double close_price = 0.0;  ///< Closing price (`"c"`).
+    double volume = 0.0;       ///< Bar volume (`"v"`), supporting fractional quantities.
+    uint64_t trade_count = 0;  ///< Trade count (`"n"`).
+    double vwap = 0.0;         ///< Volume-weighted average price (`"vw"`).
 };
 
-/**
- * @brief A type representing bars for multiple symbols
- */
+/// Multi-symbol paginated bars response.
 class Bars {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Bars envelope.
     Status fromJSON(const std::string& json);
 
-public:
-    std::map<std::string, std::vector<Bar>> bars;
-    std::string next_page_token;  // v2 pagination
+    std::map<std::string, std::vector<Bar>> bars;  ///< Bar series keyed by symbol.
+    std::string next_page_token;                   ///< Continuation token for pagination.
 };
 
 }  // namespace alpaca::markets

@@ -8,27 +8,18 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing an Alpaca watchlist
- */
+/// User-defined symbol watchlist from `/v2/watchlists`.
 class Watchlist {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Watchlist.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string account_id;
-    std::vector<Asset> assets;
-    std::string created_at;
-    std::string id;
-    std::string name;
-    std::string updated_at;
+    std::string account_id;     ///< Owning account UUID.
+    std::vector<Asset> assets;  ///< Assets included in this watchlist.
+    std::string created_at;     ///< Creation timestamp (RFC3339).
+    std::string id;             ///< Watchlist UUID.
+    std::string name;           ///< Watchlist display name.
+    std::string updated_at;     ///< Last update timestamp (RFC3339).
 };
 
 }  // namespace alpaca::markets

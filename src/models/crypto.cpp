@@ -1,8 +1,33 @@
 #include <alpaca/markets/crypto.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
+
+namespace {
+
+Status parseOrderbookLevels(const glz::generic_u64::object_t& obj, std::string_view key,
+                            std::vector<CryptoOrderbookEntry>& out) {
+    const glz::generic_u64::object_t::const_iterator it = obj.find(key);
+    if (it == obj.end() || !it->second.is_array()) {
+        return Status();
+    }
+    const glz::generic_u64::array_t& arr = it->second.get_array();
+    out.reserve(arr.size());
+    for (const glz::generic_u64& elem : arr) {
+        if (!elem.is_object()) {
+            return {1, "Deserialized valid JSON but orderbook level wasn't an object"};
+        }
+        const glz::generic_u64::object_t& node = elem.get_object();
+        CryptoOrderbookEntry level;
+        PARSE_DOUBLE(level.price, "p");
+        PARSE_DOUBLE(level.size, "s");
+        out.push_back(level);
+    }
+    return Status();
+}
+
+}  // namespace
 
 std::string cryptoFeedToString(CryptoFeed feed) {
     switch (feed) {
@@ -22,152 +47,118 @@ CryptoFeed stringToCryptoFeed(const std::string& s) {
     return CryptoFeed::US;
 }
 
-Status CryptoTrade::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto trade");
+namespace json_detail {
 
-    PARSE_DOUBLE(price, "p");
-    PARSE_DOUBLE(size, "s");
-    PARSE_STRING(timestamp, "t");
-    PARSE_UINT64(id, "i");
-    PARSE_STRING(taker_side, "tks");
-
+Status parseObject(const glz::generic_u64::object_t& node, CryptoTrade& out) {
+    PARSE_DOUBLE(out.price, "p");
+    PARSE_DOUBLE(out.size, "s");
+    PARSE_STRING(out.timestamp, "t");
+    PARSE_UINT64(out.id, "i");
+    PARSE_STRING(out.taker_side, "tks");
     return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoQuote& out) {
+    PARSE_DOUBLE(out.ask_price, "ap");
+    PARSE_DOUBLE(out.ask_size, "as");
+    PARSE_DOUBLE(out.bid_price, "bp");
+    PARSE_DOUBLE(out.bid_size, "bs");
+    PARSE_STRING(out.timestamp, "t");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoBar& out) {
+    PARSE_STRING(out.timestamp, "t");
+    PARSE_DOUBLE(out.open_price, "o");
+    PARSE_DOUBLE(out.high_price, "h");
+    PARSE_DOUBLE(out.low_price, "l");
+    PARSE_DOUBLE(out.close_price, "c");
+    PARSE_DOUBLE(out.volume, "v");
+    PARSE_UINT64(out.trade_count, "n");
+    PARSE_DOUBLE(out.vwap, "vw");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoOrderbook& out) {
+    PARSE_STRING(out.timestamp, "t");
+    if (Status s = parseOrderbookLevels(node, "b", out.bids); !s.ok()) {
+        return s;
+    }
+    return parseOrderbookLevels(node, "a", out.asks);
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoSnapshot& out) {
+    if (Status s = parseNestedObject(node, "latestTrade", "crypto trade", out.latest_trade); !s.ok()) {
+        return s;
+    }
+    if (Status s = parseNestedObject(node, "latestQuote", "crypto quote", out.latest_quote); !s.ok()) {
+        return s;
+    }
+    if (Status s = parseNestedObject(node, "minuteBar", "crypto bar", out.minute_bar); !s.ok()) {
+        return s;
+    }
+    if (Status s = parseNestedObject(node, "dailyBar", "crypto bar", out.daily_bar); !s.ok()) {
+        return s;
+    }
+    return parseNestedObject(node, "prevDailyBar", "crypto bar", out.prev_daily_bar);
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoTrades& out) {
+    if (Status s = parseSymbolVectorMap(node, "trades", "crypto trade", out.trades); !s.ok()) {
+        return s;
+    }
+    PARSE_STRING(out.next_page_token, "next_page_token");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoQuotes& out) {
+    if (Status s = parseSymbolVectorMap(node, "quotes", "crypto quote", out.quotes); !s.ok()) {
+        return s;
+    }
+    PARSE_STRING(out.next_page_token, "next_page_token");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, CryptoBars& out) {
+    if (Status s = parseSymbolVectorMap(node, "bars", "crypto bar", out.bars); !s.ok()) {
+        return s;
+    }
+    PARSE_STRING(out.next_page_token, "next_page_token");
+    return Status();
+}
+
+}  // namespace json_detail
+
+Status CryptoTrade::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "crypto trade", *this);
 }
 
 Status CryptoQuote::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto quote");
-
-    PARSE_DOUBLE(ask_price, "ap");
-    PARSE_DOUBLE(ask_size, "as");
-    PARSE_DOUBLE(bid_price, "bp");
-    PARSE_DOUBLE(bid_size, "bs");
-    PARSE_STRING(timestamp, "t");
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto quote", *this);
 }
 
 Status CryptoBar::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto bar");
-
-    PARSE_STRING(timestamp, "t");
-    PARSE_DOUBLE(open_price, "o");
-    PARSE_DOUBLE(high_price, "h");
-    PARSE_DOUBLE(low_price, "l");
-    PARSE_DOUBLE(close_price, "c");
-    PARSE_DOUBLE(volume, "v");
-    PARSE_UINT64(trade_count, "n");
-    PARSE_DOUBLE(vwap, "vw");
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto bar", *this);
 }
 
-namespace {
-
-Status parseNested(const glz::generic_u64::object_t& obj, const char* key, auto& target_model) {
-    glz::generic_u64::object_t::const_iterator it = obj.find(key);
-    if (it == obj.end() || !it->second.is_object()) {
-        return Status();
-    }
-    return target_model.fromJSON(json_detail::write(it->second));
+Status CryptoOrderbook::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "crypto orderbook", *this);
 }
-
-}  // namespace
 
 Status CryptoSnapshot::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto snapshot");
-
-    if (Status s = parseNested(node, "latestTrade", latest_trade); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "latestQuote", latest_quote); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "minuteBar", minute_bar); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "dailyBar", daily_bar); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "prevDailyBar", prev_daily_bar); !s.ok()) {
-        return s;
-    }
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto snapshot", *this);
 }
 
 Status CryptoTrades::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto trades");
-
-    glz::generic_u64::object_t::const_iterator trades_it = node.find("trades");
-    if (trades_it != node.end() && trades_it->second.is_object()) {
-        for (const auto& [symbol, value] : trades_it->second.get_object()) {
-            std::vector<CryptoTrade> symbol_trades;
-            if (value.is_array()) {
-                for (const glz::generic_u64& item : value.get_array()) {
-                    CryptoTrade trade;
-                    if (Status status = trade.fromJSON(json_detail::write(item)); !status.ok()) {
-                        return status;
-                    }
-                    symbol_trades.push_back(trade);
-                }
-            }
-            trades[symbol] = symbol_trades;
-        }
-    }
-
-    PARSE_STRING(next_page_token, "next_page_token");
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto trades", *this);
 }
 
 Status CryptoQuotes::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto quotes");
-
-    glz::generic_u64::object_t::const_iterator quotes_it = node.find("quotes");
-    if (quotes_it != node.end() && quotes_it->second.is_object()) {
-        for (const auto& [symbol, value] : quotes_it->second.get_object()) {
-            std::vector<CryptoQuote> symbol_quotes;
-            if (value.is_array()) {
-                for (const glz::generic_u64& item : value.get_array()) {
-                    CryptoQuote quote;
-                    if (Status status = quote.fromJSON(json_detail::write(item)); !status.ok()) {
-                        return status;
-                    }
-                    symbol_quotes.push_back(quote);
-                }
-            }
-            quotes[symbol] = symbol_quotes;
-        }
-    }
-
-    PARSE_STRING(next_page_token, "next_page_token");
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto quotes", *this);
 }
 
 Status CryptoBars::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("crypto bars");
-
-    glz::generic_u64::object_t::const_iterator bars_it = node.find("bars");
-    if (bars_it != node.end() && bars_it->second.is_object()) {
-        for (const auto& [symbol, value] : bars_it->second.get_object()) {
-            std::vector<CryptoBar> symbol_bars;
-            if (value.is_array()) {
-                for (const glz::generic_u64& item : value.get_array()) {
-                    CryptoBar bar;
-                    if (Status status = bar.fromJSON(json_detail::write(item)); !status.ok()) {
-                        return status;
-                    }
-                    symbol_bars.push_back(bar);
-                }
-            }
-            bars[symbol] = symbol_bars;
-        }
-    }
-
-    PARSE_STRING(next_page_token, "next_page_token");
-
-    return Status();
+    return json_detail::parseJsonString(json, "crypto bars", *this);
 }
 
 }  // namespace alpaca::markets

@@ -2,20 +2,43 @@
 
 #include <glaze/glaze.hpp>
 #include <glaze/json/generic.hpp>
+#include <libwebsockets.h>
+#include <openssl/opensslv.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
+#include "lws_tls_backend.hpp"
 
 namespace alpaca::markets::stream {
 
 namespace {
-const std::string kAuthorizationStream = "authorization";
-const std::string kListeningStream = "listening";
-const std::string kTradeUpdatesStream = "trade_updates";
-const std::string kAccountUpdatesStream = "account_updates";
+
+constexpr std::string_view kAuthorizationStream = "authorization";
+constexpr std::string_view kListeningStream = "listening";
+constexpr std::string_view kTradeUpdatesStream = "trade_updates";
+constexpr std::string_view kAccountUpdatesStream = "account_updates";
+constexpr std::size_t kDefaultMaxFrameBytes = std::size_t{4} * 1024U * 1024U;
+constexpr std::size_t kMaxTxQueueSize = 1024U;
 
 std::string streamToString(StreamType stream) {
     switch (stream) {
@@ -28,13 +51,205 @@ std::string streamToString(StreamType stream) {
             return "unknown";
     }
 }
+
+std::uint16_t clampSeconds(std::chrono::seconds value, std::uint16_t fallback) {
+    if (value <= std::chrono::seconds::zero()) {
+        return fallback;
+    }
+    return static_cast<std::uint16_t>(std::clamp<std::int64_t>(value.count(), 1, 65535));
+}
+
+bool hasControlChars(std::string_view text) {
+    for (const unsigned char ch : text) {
+        if (ch < 0x20U || ch == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string buildSubscriptionAction(std::string_view action, const DataStreamSubscription& sub) {
+    glz::generic_u64 root = glz::generic_u64::object_t{};
+    glz::generic_u64::object_t& obj = root.get_object();
+    obj["action"] = std::string(action);
+
+    auto appendArray = [&obj](const char* key, const std::vector<std::string>& symbols) {
+        if (symbols.empty()) {
+            return;
+        }
+        glz::generic_u64 arr = glz::generic_u64::array_t{};
+        glz::generic_u64::array_t& items = arr.get_array();
+        items.reserve(symbols.size());
+        for (const std::string& sym : symbols) {
+            items.emplace_back(sym);
+        }
+        obj[key] = std::move(arr);
+    };
+
+    appendArray("trades", sub.trades);
+    appendArray("quotes", sub.quotes);
+    appendArray("bars", sub.bars);
+
+    std::string out;
+    (void)glz::write_json(root, out);
+    return out;
+}
+
+#if ALPACA_LWS_TLS_IS_OPENSSL
+
+int rejectEveryCertificate(X509_STORE_CTX* /*chain*/, void* /*unused*/) noexcept {
+    return 0;
+}
+
+// Restrict OpenSSL verification to default verify paths (and certificates LWS
+// loaded directly such as Windows system roots), removing LWS's relative
+// "../share" CA directory fallback.
+void trustDefaultVerifyPathsOnly(SSL_CTX* tls) noexcept {
+    X509_STORE* trusted = X509_STORE_new();
+    bool complete = trusted != nullptr && X509_STORE_set_default_paths(trusted) == 1;
+    if (complete) {
+#if OPENSSL_VERSION_NUMBER >= 0x30300000L
+        STACK_OF(X509_OBJECT)* loaded = X509_STORE_get1_objects(SSL_CTX_get_cert_store(tls));
+        complete = loaded != nullptr;
+#else
+        STACK_OF(X509_OBJECT)* loaded = X509_STORE_get0_objects(SSL_CTX_get_cert_store(tls));
+#endif
+        for (int idx = 0; complete && idx < sk_X509_OBJECT_num(loaded); ++idx) {
+            const X509_OBJECT* object = sk_X509_OBJECT_value(loaded, idx);
+            if (X509* cert = X509_OBJECT_get0_X509(object)) {
+                complete = X509_STORE_add_cert(trusted, cert) == 1;
+            } else if (X509_CRL* crl = X509_OBJECT_get0_X509_CRL(object)) {
+                complete = X509_STORE_add_crl(trusted, crl) == 1;
+            }
+        }
+#if OPENSSL_VERSION_NUMBER >= 0x30300000L
+        sk_X509_OBJECT_pop_free(loaded, X509_OBJECT_free);
+#endif
+    }
+    if (!complete) {
+        X509_STORE_free(trusted);
+        SSL_CTX_set_cert_verify_callback(tls, rejectEveryCertificate, nullptr);
+        return;
+    }
+    SSL_CTX_set_cert_store(tls, trusted);
+}
+
+#endif
+
+void silenceLwsLogsOnce() {
+    static std::once_flag once;
+    std::call_once(once, []() { lws_set_log_level(0, nullptr); });
+}
+
+// Keep one idle LWS context alive so libwebsockets 4.4+ does not invoke
+// OPENSSL_cleanup() when the last user context is destroyed, which would break
+// subsequent HTTPS REST calls in the same process.
+void keepOpenSslInitialized() {
+    static std::mutex keeper_mutex;
+    static lws_context* keeper = nullptr;
+    const std::lock_guard<std::mutex> lock(keeper_mutex);
+    if (keeper != nullptr) {
+        return;
+    }
+    silenceLwsLogsOnce();
+    static const std::array<lws_protocols, 2> kKeeperProtocols{{
+        {"alpaca-keeper", lws_callback_http_dummy, 0, 0, 0, nullptr, 0},
+        {nullptr, nullptr, 0, 0, 0, nullptr, 0},
+    }};
+    lws_context_creation_info info{};
+    info.port = CONTEXT_PORT_NO_LISTEN;
+    info.protocols = kKeeperProtocols.data();
+    info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+    keeper = lws_create_context(&info);
+}
+
 }  // namespace
 
+Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url) {
+    if (url.empty() || hasControlChars(url)) {
+        return std::unexpected<Status>(Status(1, "Invalid WebSocket URL"));
+    }
+
+    ParsedWebSocketUrl parsed;
+    std::string_view rest;
+    if (url.starts_with("wss://")) {
+        parsed.use_tls = true;
+        parsed.port = 443;
+        rest = url.substr(6);
+    } else if (url.starts_with("ws://")) {
+        parsed.use_tls = false;
+        parsed.port = 80;
+        rest = url.substr(5);
+    } else {
+        return std::unexpected<Status>(Status(1, "WebSocket URL must start with ws:// or wss://"));
+    }
+
+    if (rest.empty()) {
+        return std::unexpected<Status>(Status(1, "WebSocket URL is missing a host"));
+    }
+
+    const std::size_t sep = rest.find_first_of("/?#");
+    std::string_view authority = sep == std::string_view::npos ? rest : rest.substr(0, sep);
+    if (sep == std::string_view::npos) {
+        parsed.path = "/";
+    } else if (rest[sep] == '/') {
+        parsed.path = std::string(rest.substr(sep));
+    } else {
+        parsed.path = "/" + std::string(rest.substr(sep));
+    }
+
+    if (authority.empty() || authority.find('@') != std::string_view::npos ||
+        authority.find(' ') != std::string_view::npos) {
+        return std::unexpected<Status>(Status(1, "Invalid WebSocket authority"));
+    }
+    if (parsed.path.find(' ') != std::string::npos || parsed.path.find('#') != std::string::npos ||
+        parsed.path.find('\r') != std::string::npos || parsed.path.find('\n') != std::string::npos) {
+        return std::unexpected<Status>(Status(1, "Invalid WebSocket URL path"));
+    }
+
+    std::string_view host_part = authority;
+    std::string_view port_part;
+    if (authority.front() == '[') {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos || close <= 1) {
+            return std::unexpected<Status>(Status(1, "Invalid IPv6 host in WebSocket URL"));
+        }
+        host_part = authority.substr(1, close - 1);
+        const std::string_view suffix = authority.substr(close + 1);
+        if (!suffix.empty()) {
+            if (suffix.front() != ':') {
+                return std::unexpected<Status>(Status(1, "Invalid port delimiter in WebSocket URL"));
+            }
+            port_part = suffix.substr(1);
+        }
+    } else if (const std::size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
+        host_part = authority.substr(0, colon);
+        port_part = authority.substr(colon + 1);
+        if (host_part.find(':') != std::string_view::npos) {
+            return std::unexpected<Status>(Status(1, "Unbracketed IPv6 literal in WebSocket URL"));
+        }
+    }
+
+    if (host_part.empty()) {
+        return std::unexpected<Status>(Status(1, "WebSocket URL host cannot be empty"));
+    }
+    parsed.host = std::string(host_part);
+
+    if (!port_part.empty()) {
+        unsigned int port_val = 0;
+        const std::from_chars_result res =
+            std::from_chars(port_part.data(), port_part.data() + port_part.size(), port_val);
+        if (res.ec != std::errc{} || res.ptr != port_part.data() + port_part.size() || port_val == 0 ||
+            port_val > 65535U) {
+            return std::unexpected<Status>(Status(1, "WebSocket URL port out of range"));
+        }
+        parsed.port = static_cast<std::uint16_t>(port_val);
+    }
+
+    return parsed;
+}
+
 std::string MessageGenerator::authentication(const std::string& key_id, const std::string& secret_key) const {
-    // Build the {action, data: {key_id, secret_key}} envelope as a typed
-    // glz::generic_u64 so we don't have to declare a one-off struct. Glaze writes
-    // ordered_map keys in insertion order, matching the pre-migration
-    // RapidJSON Writer output.
     glz::generic_u64 root = glz::generic_u64::object_t{};
     glz::generic_u64::object_t& obj = root.get_object();
     obj["action"] = std::string("authenticate");
@@ -60,7 +275,7 @@ std::string MessageGenerator::listen(const std::set<StreamType>& streams) const 
 
     glz::generic_u64 streams_arr = glz::generic_u64::array_t{};
     glz::generic_u64::array_t& arr = streams_arr.get_array();
-    for (const StreamType& stream : streams) {
+    for (const StreamType stream : streams) {
         arr.emplace_back(streamToString(stream));
     }
     data_obj["streams"] = std::move(streams_arr);
@@ -71,20 +286,28 @@ std::string MessageGenerator::listen(const std::set<StreamType>& streams) const 
     return out;
 }
 
+std::string MessageGenerator::dataAuthentication(const std::string& key_id, const std::string& secret_key) const {
+    glz::generic_u64 root = glz::generic_u64::object_t{};
+    glz::generic_u64::object_t& obj = root.get_object();
+    obj["action"] = std::string("auth");
+    obj["key"] = key_id;
+    obj["secret"] = secret_key;
+
+    std::string out;
+    (void)glz::write_json(root, out);
+    return out;
+}
+
+std::string MessageGenerator::dataSubscribe(const DataStreamSubscription& subscription) const {
+    return buildSubscriptionAction("subscribe", subscription);
+}
+
+std::string MessageGenerator::dataUnsubscribe(const DataStreamSubscription& subscription) const {
+    return buildSubscriptionAction("unsubscribe", subscription);
+}
+
 std::pair<Status, Reply> parseReply(const std::string& text) {
     Reply r;
-
-    // Stream replies are a typed envelope:
-    //   {"stream": "<name>", "data": <opaque object>}
-    //
-    // The "data" payload's schema depends on the stream type. We keep
-    // the existing contract: pass the data sub-object through to the
-    // caller as a JSON string so per-stream handlers can re-parse with
-    // their own schema. The outer envelope is parsed via glz::generic_u64
-    // because Glaze's tagged-union support (glz::tag, glz::ids) maps a
-    // stream-name discriminator to *typed* alternatives, but our
-    // sub-models for trade_updates / account_updates are not declared
-    // here (they live in downstream consumers' code).
     glz::generic_u64 root{};
     if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, text); ec) {
         return {Status(1, "Received parse error when deserializing reply JSON"), r};
@@ -94,37 +317,769 @@ std::pair<Status, Reply> parseReply(const std::string& text) {
     }
     const glz::generic_u64::object_t& obj = root.get_object();
 
-    glz::generic_u64::object_t::const_iterator stream_it = obj.find("stream");
+    const glz::generic_u64::object_t::const_iterator stream_it = obj.find("stream");
     if (stream_it == obj.end() || !stream_it->second.is_string()) {
         return {Status(1, "Reply did not contain stream key"), r};
     }
-    const std::string stream = stream_it->second.get<std::string>();
-    if (stream == kAuthorizationStream) {
-        r.reply_type = ReplyType::Authorization;
-        return {Status(), r};
-    } else if (stream == kListeningStream) {
-        r.reply_type = ReplyType::Listening;
-        return {Status(), r};
-    } else if (stream == kTradeUpdatesStream) {
-        r.reply_type = ReplyType::Update;
-        r.stream_type = StreamType::TradeUpdates;
-    } else if (stream == kAccountUpdatesStream) {
-        r.reply_type = ReplyType::Update;
-        r.stream_type = StreamType::AccountUpdates;
-    } else {
-        std::ostringstream ss;
-        ss << "Unknown stream string: " << stream;
-        return {Status(1, ss.str()), r};
-    }
+    const std::string& stream = stream_it->second.get<std::string>();
 
-    glz::generic_u64::object_t::const_iterator data_it = obj.find("data");
+    const glz::generic_u64::object_t::const_iterator data_it = obj.find("data");
     if (data_it != obj.end() && data_it->second.is_object()) {
         std::string data_json;
         (void)glz::write_json(data_it->second, data_json);
         r.data = std::move(data_json);
     }
 
-    return {Status(), r};
+    if (stream == kAuthorizationStream) {
+        r.reply_type = ReplyType::Authorization;
+        return {Status(), r};
+    }
+    if (stream == kListeningStream) {
+        r.reply_type = ReplyType::Listening;
+        return {Status(), r};
+    }
+    if (stream == kTradeUpdatesStream) {
+        r.reply_type = ReplyType::Update;
+        r.stream_type = StreamType::TradeUpdates;
+        return {Status(), r};
+    }
+    if (stream == kAccountUpdatesStream) {
+        r.reply_type = ReplyType::Update;
+        r.stream_type = StreamType::AccountUpdates;
+        return {Status(), r};
+    }
+
+    return {Status(1, "Unknown stream string: " + stream), r};
+}
+
+Expected<std::vector<DataMessage>> parseDataMessages(std::string_view payload) {
+    glz::generic_u64 root{};
+    if (Status s = json_detail::parseJsonRoot(payload, "data stream", root); !s.ok()) {
+        return std::unexpected<Status>(std::move(s));
+    }
+    if (!root.is_array()) {
+        return std::unexpected<Status>(Status(1, "Expected JSON array for market data stream frame"));
+    }
+
+    const glz::generic_u64::array_t& arr = root.get_array();
+    std::vector<DataMessage> messages;
+    messages.reserve(arr.size());
+
+    for (const glz::generic_u64& elem : arr) {
+        if (!elem.is_object()) {
+            return std::unexpected<Status>(Status(1, "Market data stream entry must be a JSON object"));
+        }
+        const glz::generic_u64::object_t& obj = elem.get_object();
+        std::string tag;
+        if (!json_detail::obj_get_string(obj, "T", tag)) {
+            return std::unexpected<Status>(Status(1, "Market data stream entry missing string 'T' discriminator"));
+        }
+
+        DataMessage msg;
+        json_detail::obj_get_string(obj, "S", msg.symbol);
+        if (tag == "success") {
+            msg.type = DataMessageType::Success;
+            json_detail::obj_get_string(obj, "msg", msg.message);
+        } else if (tag == "error") {
+            msg.type = DataMessageType::Error;
+            json_detail::obj_get_string(obj, "msg", msg.message);
+            (void)json_detail::obj_get_int(obj, "code", msg.error_code);
+        } else if (tag == "subscription") {
+            msg.type = DataMessageType::Subscription;
+            (void)glz::write_json(elem, msg.raw_json);
+        } else if (tag == "t") {
+            msg.type = DataMessageType::Trade;
+            Trade trade;
+            if (Status s = json_detail::parseObject(obj, trade); !s.ok()) {
+                return std::unexpected<Status>(std::move(s));
+            }
+            msg.trade = std::move(trade);
+        } else if (tag == "q") {
+            msg.type = DataMessageType::Quote;
+            Quote quote;
+            if (Status s = json_detail::parseObject(obj, quote); !s.ok()) {
+                return std::unexpected<Status>(std::move(s));
+            }
+            msg.quote = std::move(quote);
+        } else if (tag == "b") {
+            msg.type = DataMessageType::Bar;
+            Bar bar;
+            if (Status s = json_detail::parseObject(obj, bar); !s.ok()) {
+                return std::unexpected<Status>(std::move(s));
+            }
+            msg.bar = std::move(bar);
+        } else {
+            msg.type = DataMessageType::Unknown;
+            (void)glz::write_json(elem, msg.raw_json);
+        }
+        messages.push_back(std::move(msg));
+    }
+
+    return messages;
+}
+
+struct Client::Impl : std::enable_shared_from_this<Impl> {
+    Impl(Environment env_in, StreamConfig cfg_in) : env(std::move(env_in)), config(std::move(cfg_in)) {
+        protocols[0] = lws_protocols{"alpaca-ws", &Impl::lwsCallback, 0, 65536, 0, nullptr, 0};
+        protocols[1] = lws_protocols{nullptr, nullptr, 0, 0, 0, nullptr, 0};
+        retry_policy.secs_since_valid_ping = clampSeconds(config.ping_interval, 30);
+        retry_policy.secs_since_valid_hangup = clampSeconds(config.idle_timeout, 60);
+    }
+
+    void setState(ConnectionState next) {
+        std::function<void(ConnectionState)> cb;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (!running && next != ConnectionState::Disconnected) {
+                return;
+            }
+            if (state == next) {
+                return;
+            }
+            state = next;
+            cb = state_cb;
+        }
+        if (cb) {
+            cb(next);
+        }
+    }
+
+    void emitError(const Status& err) {
+        std::function<void(const Status&)> cb;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            cb = error_cb;
+        }
+        if (cb) {
+            cb(err);
+        }
+    }
+
+    void settleConnect(Status status) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!connect_settled) {
+            connect_status = std::move(status);
+            connect_settled = true;
+            cv.notify_all();
+        }
+    }
+
+    void cancelService() {
+        const std::lock_guard<std::mutex> lock(cancel_mutex);
+        if (cancel_context != nullptr) {
+            lws_cancel_service(cancel_context);
+        }
+    }
+
+    Status enqueueText(std::string payload) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (!running || stop_requested) {
+                return {1, "WebSocket client is not running"};
+            }
+            if (tx_queue.size() >= kMaxTxQueueSize) {
+                return {1, "WebSocket outbound queue full"};
+            }
+            tx_queue.push_back(std::move(payload));
+        }
+        cancelService();
+        return Status();
+    }
+
+    void enqueueTextFromService(std::string payload) {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (tx_queue.size() < kMaxTxQueueSize) {
+                tx_queue.push_back(std::move(payload));
+            }
+        }
+        if (active_wsi != nullptr) {
+            lws_callback_on_writable(active_wsi);
+        }
+    }
+
+    void handleFrame(const std::string& frame) {
+        std::function<void(std::string_view)> raw_cb;
+        std::function<void(const Reply&)> reply_cb;
+        std::function<void(const DataMessage&)> data_cb;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            raw_cb = raw_message_cb;
+            reply_cb = trading_reply_cb;
+            data_cb = data_message_cb;
+        }
+        if (raw_cb) {
+            raw_cb(frame);
+        }
+
+        if (config.mode == StreamMode::TradingUpdates) {
+            auto [status, reply] = parseReply(frame);
+            if (!status.ok()) {
+                emitError(status);
+                return;
+            }
+            if (reply.reply_type == ReplyType::Authorization) {
+                bool authorized = false;
+                glz::generic_u64 data_root{};
+                if (!glz::read<json_detail::kReadOptions>(data_root, reply.data) && data_root.is_object()) {
+                    std::string auth_status;
+                    if (json_detail::obj_get_string(data_root.get_object(), "status", auth_status) &&
+                        auth_status == "authorized") {
+                        authorized = true;
+                    }
+                }
+                if (!authorized) {
+                    emitError(Status(1, "Trading stream authentication rejected"));
+                    requestStopInternal();
+                } else {
+                    setState(ConnectionState::Authenticated);
+                    if (config.auto_authenticate && !config.trading_streams.empty()) {
+                        const MessageGenerator gen;
+                        enqueueTextFromService(gen.listen(config.trading_streams));
+                    }
+                }
+            }
+            if (reply_cb) {
+                reply_cb(reply);
+            }
+            return;
+        }
+
+        Expected<std::vector<DataMessage>> parsed = parseDataMessages(frame);
+        if (!parsed.has_value()) {
+            emitError(parsed.error());
+            return;
+        }
+        const MessageGenerator gen;
+        for (const DataMessage& msg : *parsed) {
+            if (msg.type == DataMessageType::Success) {
+                if (msg.message == "connected" && config.auto_authenticate && !sent_data_auth) {
+                    sent_data_auth = true;
+                    enqueueTextFromService(gen.dataAuthentication(env.getAPIKeyID(), env.getAPISecretKey()));
+                } else if (msg.message == "authenticated") {
+                    setState(ConnectionState::Authenticated);
+                    if (!config.data_subscription.empty()) {
+                        enqueueTextFromService(gen.dataSubscribe(config.data_subscription));
+                    }
+                }
+            } else if (msg.type == DataMessageType::Error) {
+                emitError(
+                    Status(1, "Market data stream error (" + std::to_string(msg.error_code) + "): " + msg.message));
+            }
+            if (data_cb) {
+                data_cb(msg);
+            }
+        }
+    }
+
+    void requestStopInternal() {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            stop_requested = true;
+        }
+        cancelService();
+    }
+
+    static int lwsCallback(lws* wsi, lws_callback_reasons reason, void* user, void* in, std::size_t len) {
+        if (reason == LWS_CALLBACK_OPENSSL_LOAD_EXTRA_CLIENT_VERIFY_CERTS) {
+#if ALPACA_LWS_TLS_IS_OPENSSL
+            if (user != nullptr) {
+                trustDefaultVerifyPathsOnly(static_cast<SSL_CTX*>(user));
+            }
+#endif
+            return 0;
+        }
+
+        Impl* self = static_cast<Impl*>(user);
+        if (self == nullptr && wsi != nullptr) {
+            lws_context* ctx = lws_get_context(wsi);
+            if (ctx != nullptr) {
+                self = static_cast<Impl*>(lws_context_user(ctx));
+            }
+        }
+        if (self == nullptr) {
+            return 0;
+        }
+
+        switch (reason) {
+            case LWS_CALLBACK_CLIENT_ESTABLISHED: {
+                self->active_wsi = wsi;
+                self->setState(ConnectionState::Connected);
+                self->settleConnect(Status());
+                if (self->config.mode == StreamMode::TradingUpdates && self->config.auto_authenticate) {
+                    const MessageGenerator gen;
+                    self->enqueueTextFromService(
+                        gen.authentication(self->env.getAPIKeyID(), self->env.getAPISecretKey()));
+                }
+                bool has_tx = false;
+                {
+                    const std::lock_guard<std::mutex> lock(self->mutex);
+                    has_tx = !self->tx_queue.empty();
+                }
+                if (has_tx) {
+                    lws_callback_on_writable(wsi);
+                }
+                return 0;
+            }
+            case LWS_CALLBACK_CLIENT_CONNECTION_ERROR: {
+                const std::string detail =
+                    (in != nullptr && len > 0) ? std::string(static_cast<const char*>(in), len) : "connection error";
+                const Status err(1, "WebSocket connection failed: " + detail);
+                self->active_wsi = nullptr;
+                self->settleConnect(err);
+                self->emitError(err);
+                self->requestStopInternal();
+                return -1;
+            }
+            case LWS_CALLBACK_CLIENT_RECEIVE: {
+                const std::size_t max_bytes =
+                    self->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : self->config.max_frame_bytes;
+                if (len > max_bytes || self->rx_buffer.size() > max_bytes - len) {
+                    self->rx_buffer.clear();
+                    self->rx_buffer.shrink_to_fit();
+                    const Status err(1, "Incoming WebSocket frame exceeded max_frame_bytes");
+                    self->emitError(err);
+                    self->requestStopInternal();
+                    return -1;
+                }
+                if (in != nullptr && len > 0) {
+                    self->rx_buffer.append(static_cast<const char*>(in), len);
+                }
+                if (lws_is_final_fragment(wsi) != 0 && lws_remaining_packet_payload(wsi) == 0) {
+                    const std::string completed = std::move(self->rx_buffer);
+                    self->rx_buffer.clear();
+                    self->handleFrame(completed);
+                    bool stopping = false;
+                    {
+                        const std::lock_guard<std::mutex> lock(self->mutex);
+                        stopping = self->stop_requested;
+                    }
+                    if (stopping) {
+                        return -1;
+                    }
+                }
+                return 0;
+            }
+            case LWS_CALLBACK_CLIENT_WRITEABLE: {
+                std::string next_msg;
+                bool more = false;
+                bool stopping = false;
+                {
+                    const std::lock_guard<std::mutex> lock(self->mutex);
+                    stopping = self->stop_requested;
+                    if (!stopping && !self->tx_queue.empty()) {
+                        next_msg = std::move(self->tx_queue.front());
+                        self->tx_queue.pop_front();
+                        more = !self->tx_queue.empty();
+                    }
+                }
+                if (stopping) {
+                    return -1;
+                }
+                if (!next_msg.empty()) {
+                    std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
+                    std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
+                    const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
+                    if (written < 0 || static_cast<std::size_t>(written) < next_msg.size()) {
+                        const Status err(1, "WebSocket write failed");
+                        self->emitError(err);
+                        self->requestStopInternal();
+                        return -1;
+                    }
+                }
+                if (more) {
+                    lws_callback_on_writable(wsi);
+                }
+                return 0;
+            }
+            case LWS_CALLBACK_CLIENT_CLOSED: {
+                self->active_wsi = nullptr;
+                self->settleConnect(Status(1, "WebSocket closed before handshake completed"));
+                self->requestStopInternal();
+                return 0;
+            }
+            case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
+                if (self->active_wsi != nullptr) {
+                    bool has_tx = false;
+                    {
+                        const std::lock_guard<std::mutex> lock(self->mutex);
+                        has_tx = !self->tx_queue.empty();
+                    }
+                    if (has_tx) {
+                        lws_callback_on_writable(self->active_wsi);
+                    }
+                }
+                return 0;
+            }
+            default:
+                return 0;
+        }
+    }
+
+    void serviceLoop(const ParsedWebSocketUrl& parsed) {
+        bool already_stopped = false;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            service_tid = std::this_thread::get_id();
+            already_stopped = stop_requested;
+        }
+        if (already_stopped) {
+            finishService();
+            return;
+        }
+
+        keepOpenSslInitialized();
+        lws_context_creation_info info{};
+        info.port = CONTEXT_PORT_NO_LISTEN;
+        info.protocols = protocols.data();
+        info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+        info.retry_and_idle_policy = &retry_policy;
+        info.user = this;
+
+        lws_context* ctx = lws_create_context(&info);
+        if (ctx == nullptr) {
+            const Status err(1, "Failed to create libwebsockets context");
+            settleConnect(err);
+            emitError(err);
+            finishService();
+            return;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(cancel_mutex);
+            cancel_context = ctx;
+        }
+
+        const std::string header_host =
+            parsed.host.find(':') != std::string::npos ? ("[" + parsed.host + "]") : parsed.host;
+        const bool default_port = (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80);
+        const std::string host_header = default_port ? header_host : (header_host + ":" + std::to_string(parsed.port));
+
+        lws_client_connect_info ccinfo{};
+        ccinfo.context = ctx;
+        ccinfo.address = parsed.host.c_str();
+        ccinfo.port = static_cast<int>(parsed.port);
+        ccinfo.path = parsed.path.c_str();
+        ccinfo.host = host_header.c_str();
+        ccinfo.origin = host_header.c_str();
+        ccinfo.local_protocol_name = "alpaca-ws";
+        ccinfo.protocol = nullptr;
+        ccinfo.ssl_connection = parsed.use_tls ? LCCSCF_USE_SSL : 0;
+        ccinfo.userdata = this;
+
+        if (lws_client_connect_via_info(&ccinfo) == nullptr) {
+            const Status err(1, "Failed to initiate WebSocket connection");
+            settleConnect(err);
+            emitError(err);
+            {
+                const std::lock_guard<std::mutex> lock(cancel_mutex);
+                cancel_context = nullptr;
+            }
+            lws_context_destroy(ctx);
+            finishService();
+            return;
+        }
+
+        while (true) {
+            bool stopping = false;
+            bool has_tx = false;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                stopping = stop_requested;
+                has_tx = !tx_queue.empty();
+            }
+            if (stopping) {
+                break;
+            }
+            if (active_wsi != nullptr && has_tx) {
+                lws_callback_on_writable(active_wsi);
+            }
+            if (lws_service(ctx, 50) < 0) {
+                break;
+            }
+        }
+
+        {
+            const std::lock_guard<std::mutex> lock(cancel_mutex);
+            cancel_context = nullptr;
+        }
+        active_wsi = nullptr;
+        lws_context_destroy(ctx);
+        finishService();
+    }
+
+    void finishService() {
+        settleConnect(Status(1, "WebSocket service exited before connection"));
+        std::function<void(ConnectionState)> cb;
+        bool state_changed = false;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            running = false;
+            service_tid = std::thread::id{};
+            if (state != ConnectionState::Disconnected) {
+                state = ConnectionState::Disconnected;
+                cb = state_cb;
+                state_changed = true;
+            }
+            cv.notify_all();
+        }
+        if (state_changed && cb) {
+            cb(ConnectionState::Disconnected);
+        }
+    }
+
+    Environment env;
+    StreamConfig config;
+    std::array<lws_protocols, 2> protocols{};
+    lws_retry_bo_t retry_policy{};
+
+    // Service-thread-only fields.
+    lws* active_wsi = nullptr;
+    std::string rx_buffer;
+    bool sent_data_auth = false;
+
+    // Synchronized shared state.
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    ConnectionState state = ConnectionState::Disconnected;
+    bool running = false;
+    bool stop_requested = false;
+    bool connect_settled = false;
+    Status connect_status;
+    std::deque<std::string> tx_queue;
+    std::thread::id service_tid;
+
+    std::function<void(const Reply&)> trading_reply_cb;
+    std::function<void(const DataMessage&)> data_message_cb;
+    std::function<void(std::string_view)> raw_message_cb;
+    std::function<void(ConnectionState)> state_cb;
+    std::function<void(const Status&)> error_cb;
+
+    std::mutex cancel_mutex;
+    lws_context* cancel_context = nullptr;
+
+    std::mutex lifecycle_mutex;
+    std::thread service_thread;
+};
+
+Client::Client(const Environment& environment, StreamConfig config)
+    : impl_(std::make_shared<Impl>(environment, std::move(config))) {}
+
+Client::~Client() {
+    try {
+        stop();
+    } catch (...) {
+        impl_.reset();
+    }
+}
+
+Client::Client(Client&& other) noexcept = default;
+
+Client& Client::operator=(Client&& other) noexcept {
+    if (this != &other) {
+        try {
+            stop();
+        } catch (...) {
+            impl_.reset();
+        }
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+
+void Client::onTradingReply(std::function<void(const Reply&)> callback) {
+    if (!impl_) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->trading_reply_cb = std::move(callback);
+}
+
+void Client::onDataMessage(std::function<void(const DataMessage&)> callback) {
+    if (!impl_) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->data_message_cb = std::move(callback);
+}
+
+void Client::onRawMessage(std::function<void(std::string_view)> callback) {
+    if (!impl_) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->raw_message_cb = std::move(callback);
+}
+
+void Client::onStateChange(std::function<void(ConnectionState)> callback) {
+    if (!impl_) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->state_cb = std::move(callback);
+}
+
+void Client::onError(std::function<void(const Status&)> callback) {
+    if (!impl_) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->error_cb = std::move(callback);
+}
+
+Status Client::start() {
+    if (!impl_) {
+        return {1, "WebSocket client was moved from"};
+    }
+
+    const std::string target_url = !impl_->config.url.empty() ? impl_->config.url
+                                                              : (impl_->config.mode == StreamMode::TradingUpdates
+                                                                     ? impl_->env.getTradingStreamURL()
+                                                                     : impl_->env.getDataStreamURL());
+
+    Expected<ParsedWebSocketUrl> parsed = parseWebSocketUrl(target_url);
+    if (!parsed.has_value()) {
+        return parsed.error();
+    }
+
+    std::shared_ptr<Impl> shared = impl_;
+    std::function<void(ConnectionState)> connecting_cb;
+    {
+        const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+        if (shared->service_thread.joinable()) {
+            const bool still_running = isRunning();
+            if (still_running) {
+                return {1, "WebSocket client is already running"};
+            }
+            shared->service_thread.join();
+        }
+        {
+            const std::lock_guard<std::mutex> lock(shared->mutex);
+            shared->running = true;
+            shared->stop_requested = false;
+            shared->connect_settled = false;
+            shared->connect_status = Status();
+            shared->tx_queue.clear();
+            shared->sent_data_auth = false;
+            shared->rx_buffer.clear();
+            if (shared->state != ConnectionState::Connecting) {
+                shared->state = ConnectionState::Connecting;
+                connecting_cb = shared->state_cb;
+            }
+            shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
+            shared->service_tid = shared->service_thread.get_id();
+        }
+    }
+    if (connecting_cb) {
+        connecting_cb(ConnectionState::Connecting);
+    }
+
+    const std::chrono::seconds timeout = shared->config.connect_timeout > std::chrono::seconds::zero()
+                                             ? shared->config.connect_timeout
+                                             : std::chrono::seconds{10};
+    Status result;
+    bool timed_out = false;
+    {
+        std::unique_lock<std::mutex> lock(shared->mutex);
+        const bool settled = shared->cv.wait_for(lock, timeout, [&shared]() { return shared->connect_settled; });
+        if (!settled) {
+            timed_out = true;
+            result = Status(1, "WebSocket connection timed out");
+        } else {
+            result = shared->connect_status;
+        }
+    }
+    if (timed_out || !result.ok()) {
+        stop();
+    }
+    return result;
+}
+
+void Client::stop() {
+    if (!impl_) {
+        return;
+    }
+    std::shared_ptr<Impl> shared = impl_;
+    bool on_service_thread = false;
+    std::function<void(ConnectionState)> disconnecting_cb;
+    {
+        const std::lock_guard<std::mutex> lock(shared->mutex);
+        shared->stop_requested = true;
+        on_service_thread = (std::this_thread::get_id() == shared->service_tid);
+        if (shared->running && shared->state != ConnectionState::Disconnecting &&
+            shared->state != ConnectionState::Disconnected) {
+            shared->state = ConnectionState::Disconnecting;
+            disconnecting_cb = shared->state_cb;
+        }
+    }
+    if (disconnecting_cb) {
+        disconnecting_cb(ConnectionState::Disconnecting);
+    }
+    shared->cancelService();
+
+    if (on_service_thread) {
+        return;
+    }
+
+    const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+    if (shared->service_thread.joinable()) {
+        shared->service_thread.join();
+    }
+}
+
+void Client::wait() {
+    if (!impl_) {
+        return;
+    }
+    std::shared_ptr<Impl> shared = impl_;
+    {
+        std::unique_lock<std::mutex> lock(shared->mutex);
+        if (std::this_thread::get_id() == shared->service_tid) {
+            return;
+        }
+        shared->cv.wait(lock, [&shared]() { return !shared->running; });
+    }
+    const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+    if (shared->service_thread.joinable()) {
+        shared->service_thread.join();
+    }
+}
+
+bool Client::isRunning() const {
+    if (!impl_) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->running;
+}
+
+ConnectionState Client::state() const {
+    if (!impl_) {
+        return ConnectionState::Disconnected;
+    }
+    const std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->state;
+}
+
+Status Client::sendText(const std::string& payload) {
+    if (!impl_) {
+        return {1, "WebSocket client was moved from"};
+    }
+    const std::size_t max_bytes =
+        impl_->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : impl_->config.max_frame_bytes;
+    if (payload.size() > max_bytes) {
+        return {1, "Outbound WebSocket payload exceeds max_frame_bytes"};
+    }
+    return impl_->enqueueText(payload);
+}
+
+Status Client::subscribe(const DataStreamSubscription& subscription) {
+    const MessageGenerator gen;
+    return sendText(gen.dataSubscribe(subscription));
+}
+
+Status Client::unsubscribe(const DataStreamSubscription& subscription) {
+    const MessageGenerator gen;
+    return sendText(gen.dataUnsubscribe(subscription));
 }
 
 Status Handler::run(Environment& env) {
@@ -134,14 +1089,70 @@ Status Handler::run(Environment& env) {
         }
     }
 
-    // Note: Full WebSocket streaming requires additional dependencies.
-    // This is a placeholder that documents the expected behavior.
-    // To implement streaming, integrate with a WebSocket library like:
-    // - Boost.Beast
-    // - websocketpp
-    // - libwebsockets
+    StreamConfig cfg;
+    cfg.mode = StreamMode::TradingUpdates;
+    cfg.url = env.getTradingStreamURL();
+    cfg.trading_streams.clear();
+    if (on_trade_update_) {
+        cfg.trading_streams.insert(StreamType::TradeUpdates);
+    }
+    if (on_account_update_) {
+        cfg.trading_streams.insert(StreamType::AccountUpdates);
+    }
 
-    return Status(1, "Streaming not yet implemented - requires WebSocket library integration");
+    std::shared_ptr<Client> client = std::make_shared<Client>(env, std::move(cfg));
+    Status terminal_error;
+    std::mutex err_mutex;
+
+    client->onTradingReply([this](const Reply& reply) {
+        if (reply.reply_type != ReplyType::Update) {
+            return;
+        }
+        if (reply.stream_type == StreamType::TradeUpdates && on_trade_update_) {
+            on_trade_update_(reply.data);
+        } else if (reply.stream_type == StreamType::AccountUpdates && on_account_update_) {
+            on_account_update_(reply.data);
+        }
+    });
+    client->onError([&terminal_error, &err_mutex](const Status& err) {
+        const std::lock_guard<std::mutex> lock(err_mutex);
+        if (terminal_error.ok()) {
+            terminal_error = err;
+        }
+    });
+
+    {
+        const std::lock_guard<std::mutex> lock(client_mutex_);
+        active_client_ = client;
+    }
+
+    Status start_status = client->start();
+    if (!start_status.ok()) {
+        const std::lock_guard<std::mutex> lock(client_mutex_);
+        active_client_.reset();
+        return start_status;
+    }
+
+    client->wait();
+
+    {
+        const std::lock_guard<std::mutex> lock(client_mutex_);
+        active_client_.reset();
+    }
+
+    const std::lock_guard<std::mutex> lock(err_mutex);
+    return terminal_error;
+}
+
+void Handler::stop() {
+    std::shared_ptr<Client> client;
+    {
+        const std::lock_guard<std::mutex> lock(client_mutex_);
+        client = active_client_;
+    }
+    if (client) {
+        client->stop();
+    }
 }
 
 }  // namespace alpaca::markets::stream

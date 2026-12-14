@@ -17,7 +17,7 @@ build/
 *.so
 *.dylib
 
-# CMake generated files
+# CMake build outputs
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
@@ -41,6 +41,7 @@ gha-secrets.txt
 # Build cache
 _deps/
 build-*/
+vcpkg_installed/
 
 # Coverage + analysis artifacts
 *.gcov

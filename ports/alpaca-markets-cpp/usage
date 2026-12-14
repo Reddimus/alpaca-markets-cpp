@@ -1,0 +1,4 @@
+alpaca-markets-cpp provides CMake targets:
+
+    find_package(alpaca_markets CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE alpaca::markets)

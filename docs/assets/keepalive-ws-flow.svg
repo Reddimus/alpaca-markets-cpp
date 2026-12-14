@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" role="img" aria-labelledby="flow-title flow-desc">
+  <title id="flow-title">REST Keep-Alive Pooling and WebSocket Streaming Flows</title>
+  <desc id="flow-desc">Side-by-side comparison of pooled HTTP/1.1 keep-alive REST requests with single-pass Glaze parsing and TLS-verified libwebsockets event streaming.</desc>
+  <defs>
+    <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+    </marker>
+    <style>
+      .bg { fill: #0f172a; rx: 14; }
+      .lane { fill: #111827; stroke: #334155; stroke-width: 1.5; rx: 12; }
+      .box { fill: #1e293b; stroke: #38bdf8; stroke-width: 1.4; rx: 8; }
+      .wsbox { fill: #1e293b; stroke: #34d399; stroke-width: 1.4; rx: 8; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .sec { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #38bdf8; }
+      .sec2 { font: 700 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #34d399; }
+      .lbl { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+      .mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .wire { stroke: #94a3b8; stroke-width: 1.6; fill: none; marker-end: url(#arr2); }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="920" height="390"/>
+  <text class="title" x="28" y="36">Hot-Path Request &amp; Real-Time Streaming Pipelines</text>
+
+  <!-- Left lane: REST Keep-Alive -->
+  <rect class="lane" x="24" y="54" width="424" height="314"/>
+  <text class="sec" x="44" y="82">1. Pooled REST Keep-Alive + Single-Pass Decode</text>
+
+  <rect class="box" x="44" y="98" width="384" height="52"/>
+  <text class="lbl" x="60" y="120">Client::v2() Call  (any thread)</text>
+  <text class="mono" x="60" y="139">Acquire ScopedLease from Trading / Data / Broker pool</text>
+
+  <line class="wire" x1="236" y1="150" x2="236" y2="174"/>
+
+  <rect class="box" x="44" y="176" width="384" height="62"/>
+  <text class="lbl" x="60" y="198">Persistent TLS HTTP/1.1 Socket (Lock-Free I/O)</text>
+  <text class="mono" x="60" y="216">Keep-Alive reuse + cert verify + 64 MiB cap</text>
+  <text class="mono" x="60" y="231">Bounded GET retry (429/5xx); writes single-attempt</text>
+
+  <line class="wire" x1="236" y1="238" x2="236" y2="262"/>
+
+  <rect class="box" x="44" y="264" width="384" height="84"/>
+  <text class="lbl" x="60" y="286">Zero Double-Serialization Model Decode</text>
+  <text class="mono" x="60" y="305">FastBar compiled Glaze path: 19.8 us/op, 22 allocs</text>
+  <text class="mono" x="60" y="322">Single-pass AST parseObject for nested models</text>
+  <text class="mono" x="60" y="339">Return healthy socket to pool -&gt; Expected&lt;T&gt;</text>
+
+  <!-- Right lane: WebSocket Streaming -->
+  <rect class="lane" x="472" y="54" width="424" height="314"/>
+  <text class="sec2" x="492" y="82">2. TLS WebSocket Streaming (libwebsockets)</text>
+
+  <rect class="wsbox" x="492" y="98" width="384" height="52"/>
+  <text class="lbl" x="508" y="120">stream::Client::start() / Handler::run()</text>
+  <text class="mono" x="508" y="139">Validate wss:// URL + launch dedicated service thread</text>
+
+  <line class="wire" x1="684" y1="150" x2="684" y2="174"/>
+
+  <rect class="wsbox" x="492" y="176" width="384" height="62"/>
+  <text class="lbl" x="508" y="198">OpenSSL 3 Handshake &amp; Auto-Auth</text>
+  <text class="mono" x="508" y="216">Default CA store only (no ../share fallback)</text>
+  <text class="mono" x="508" y="231">Trading: authenticate+listen | Data v2: auth+subscribe</text>
+
+  <line class="wire" x1="684" y1="238" x2="684" y2="262"/>
+
+  <rect class="wsbox" x="492" y="264" width="384" height="84"/>
+  <text class="lbl" x="508" y="286">Bounded Reassembly &amp; Safe Shutdown</text>
+  <text class="mono" x="508" y="305">Enforce max_frame_bytes; trim buffers &gt; 256 KiB</text>
+  <text class="mono" x="508" y="322">Dispatch Reply / DataMessage unlocked on callback</text>
+  <text class="mono" x="508" y="339">stop() wakes lws_cancel_service; safe in callbacks</text>
+</svg>

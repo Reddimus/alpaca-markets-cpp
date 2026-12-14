@@ -16,19 +16,17 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
-      - name: Verify tag matches CMakeLists project VERSION
-        # Pin the source-of-truth: the tag X.Y.Z must equal the
-        # `project(alpaca_markets VERSION X.Y.Z ...)` field in
-        # CMakeLists.txt. Without this guard the two can drift
-        # silently and corrupt `find_package(alpaca_markets VERSION
-        # X.Y.Z)` consumer queries (the generated
-        # alpaca_marketsConfigVersion.cmake tracks PROJECT_VERSION).
+      - name: Verify tag matches CMakeLists project VERSION and version.hpp
+        # Pin the source-of-truth: the tag X.Y.Z must equal both
+        # `project(alpaca_markets VERSION X.Y.Z ...)` in CMakeLists.txt
+        # and ALPACA_MARKETS_VERSION in include/alpaca/markets/version.hpp.
         # NOTE: CMake project name is `alpaca_markets` (underscore),
         # not the repo name `alpaca-markets-cpp`. ALIAS is
         # `alpaca::markets`. See CLAUDE.md.
@@ -43,7 +41,12 @@ jobs:
             echo "Bump 'project(alpaca_markets VERSION ...)' to match before tagging." >&2
             exit 1
           fi
-          echo "OK: tag $tag matches CMakeLists VERSION $cmake_version"
+          hpp_version=$(awk -F '"' '/^#define ALPACA_MARKETS_VERSION /{print $2; exit}' include/alpaca/markets/version.hpp)
+          if [ "$hpp_version" != "$version" ]; then
+            echo "::error::tag $tag implies version '$version' but version.hpp says '$hpp_version'" >&2
+            exit 1
+          fi
+          echo "OK: tag $tag matches CMakeLists VERSION $cmake_version and version.hpp"
 
       - name: Extract release notes from CHANGELOG.md
         run: |

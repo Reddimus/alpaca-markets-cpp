@@ -8,54 +8,32 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing a trade.
- *
- * Updated for Market Data API v2 response format.
- */
+/// Market Data v2 stock trade print.
 class Trade {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Trade.
     Status fromJSON(const std::string& json);
 
-public:
-    double price = 0.0;                   // "p"
-    double size = 0.0;                    // "s"
-    std::string exchange;                 // "x"
-    uint64_t id = 0;                      // "i" - trade ID
-    std::string timestamp;                // "t" - ISO 8601
-    std::vector<std::string> conditions;  // "c" - trade conditions
-    std::string tape;                     // "z" - tape (A, B, or C)
+    double price = 0.0;                   ///< Trade execution price (`"p"`).
+    double size = 0.0;                    ///< Trade size (`"s"`), supporting fractional quantities.
+    std::string exchange;                 ///< Reporting exchange code (`"x"`).
+    uint64_t id = 0;                      ///< Full-width 64-bit trade ID (`"i"`).
+    std::string timestamp;                ///< RFC3339 trade timestamp (`"t"`).
+    std::vector<std::string> conditions;  ///< Trade condition codes (`"c"`).
+    std::string tape;                     ///< SIP tape code (`"z"`, `"A"`, `"B"`, or `"C"`).
 };
 
-/**
- * @brief A type representing the latest trade for a certain symbol.
- *
- * Updated for Market Data API v2 response format.
- */
+/// Single-symbol latest trade envelope from `/v2/stocks/{symbol}/trades/latest`.
 class LatestTrade {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this LatestTrade.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string symbol;
-    Trade trade;
+    std::string symbol;  ///< Ticker symbol.
+    Trade trade;         ///< Nested latest trade.
 };
 
-// Legacy alias for backward compatibility
+/// Legacy alias for LatestTrade.
 using LastTrade = LatestTrade;
 
 }  // namespace alpaca::markets

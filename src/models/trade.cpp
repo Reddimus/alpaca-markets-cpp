@@ -1,38 +1,35 @@
 #include <alpaca/markets/trade.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status Trade::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("trade");
+namespace json_detail {
 
-    // Market Data API v2 field names
-    PARSE_DOUBLE(price, "p");               // price
-    PARSE_DOUBLE(size, "s");                // size
-    PARSE_STRING(exchange, "x");            // exchange
-    PARSE_UINT64(id, "i");                  // trade ID
-    PARSE_STRING(timestamp, "t");           // timestamp
-    PARSE_VECTOR_STRINGS(conditions, "c");  // conditions
-    PARSE_STRING(tape, "z");                // tape
-
+Status parseObject(const glz::generic_u64::object_t& node, Trade& out) {
+    PARSE_DOUBLE(out.price, "p");
+    PARSE_DOUBLE(out.size, "s");
+    PARSE_STRING(out.exchange, "x");
+    PARSE_UINT64(out.id, "i");
+    PARSE_STRING(out.timestamp, "t");
+    PARSE_VECTOR_STRINGS(out.conditions, "c");
+    PARSE_STRING(out.tape, "z");
     return Status();
 }
 
+Status parseObject(const glz::generic_u64::object_t& node, LatestTrade& out) {
+    PARSE_STRING(out.symbol, "symbol");
+    return parseNestedObject(node, "trade", "trade", out.trade);
+}
+
+}  // namespace json_detail
+
+Status Trade::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "trade", *this);
+}
+
 Status LatestTrade::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("latest trade");
-
-    PARSE_STRING(symbol, "symbol");
-
-    // v2 API: trade is under "trade" key
-    glz::generic_u64::object_t::const_iterator trade_it = node.find("trade");
-    if (trade_it != node.end() && trade_it->second.is_object()) {
-        if (Status status = trade.fromJSON(json_detail::write(trade_it->second)); !status.ok()) {
-            return status;
-        }
-    }
-
-    return Status();
+    return json_detail::parseJsonString(json, "latest trade", *this);
 }
 
 }  // namespace alpaca::markets

@@ -3,24 +3,47 @@
 #include <glaze/glaze.hpp>
 #include <glaze/json/generic.hpp>
 #include <httplib.h>
+#include <openssl/crypto.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
-#include "../detail/json.hpp"
+#include "../detail/decimal_validate.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
 namespace {
-const char* kJSONContentType = "application/json";
 
-// One transport policy for all REST methods. Writes use a single attempt.
+constexpr const char* kJSONContentType = "application/json";
+constexpr std::size_t kMaxIdleClientsPerHost = 8;
+constexpr std::chrono::seconds kIdleClientTtl{45};
+
+enum class HostKind {
+    Trading,
+    Data,
+    Broker,
+};
+
+enum class HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+};
+
 class ConfiguredClient : public httplib::Client {
 public:
     ConfiguredClient(const std::string& base_url, const Environment& environment)
@@ -29,18 +52,27 @@ public:
         set_connection_timeout(boundedTimeout(timeout.connection_timeout, std::chrono::seconds{10}));
         set_read_timeout(boundedTimeout(timeout.read_timeout, std::chrono::seconds{30}));
         set_write_timeout(boundedTimeout(timeout.write_timeout, std::chrono::seconds{30}));
-        set_payload_max_length(64 * 1024 * 1024);
+        set_payload_max_length(std::size_t{64} * 1024U * 1024U);
         set_follow_location(false);
+        set_keep_alive(true);
+        enable_server_certificate_verification(true);
     }
 
-    httplib::Result Get(const std::string& path, const httplib::Headers& headers) {
+    httplib::Result getWithRetry(const std::string& path, const httplib::Headers& headers) {
         const int retries = std::clamp(retry_.max_retries, 0, 100);
         for (int attempt = 0;; ++attempt) {
             httplib::Result result = httplib::Client::Get(path, headers);
             if (!result || !retry_.shouldRetry(result->status) || attempt >= retries) {
                 return result;
             }
-            std::this_thread::sleep_for(retry_.getDelay(attempt));
+            const std::string retry_after = result->get_header_value("Retry-After");
+            std::uint64_t seed =
+                static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                (static_cast<std::uint64_t>(attempt) + 1ULL);
+            if (seed == 0ULL) {
+                seed = 1ULL;
+            }
+            std::this_thread::sleep_for(retry_.getDelayWithRetryAfter(attempt, retry_after, seed));
         }
     }
 
@@ -48,23 +80,61 @@ private:
     static std::chrono::seconds boundedTimeout(std::chrono::seconds value, std::chrono::seconds fallback) {
         return value <= std::chrono::seconds::zero() ? fallback : std::min(value, std::chrono::seconds{86400});
     }
+
     RetryConfig retry_;
 };
 
 std::string encodeComponent(std::string_view value) {
-    constexpr char hex[] = "0123456789ABCDEF";
+    constexpr char kHex[] = "0123456789ABCDEF";
     std::string encoded;
+    encoded.reserve(value.size());
     for (const unsigned char c : value) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
             c == '.' || c == '~') {
             encoded.push_back(static_cast<char>(c));
         } else {
             encoded.push_back('%');
-            encoded.push_back(hex[c >> 4]);
-            encoded.push_back(hex[c & 15]);
+            encoded.push_back(kHex[c >> 4U]);
+            encoded.push_back(kHex[c & 15U]);
         }
     }
     return encoded;
+}
+
+std::string joinCSV(const std::vector<std::string>& items) {
+    std::string joined;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) {
+            joined.push_back(',');
+        }
+        joined += items[i];
+    }
+    return joined;
+}
+
+std::string appendQuery(const std::string& base_path, const httplib::Params& params) {
+    if (params.empty()) {
+        return base_path;
+    }
+    return base_path + "?" + httplib::detail::params_to_query_str(params);
+}
+
+httplib::Params buildTimeRangeParams(const std::string& start, const std::string& end, unsigned int limit,
+                                     const std::string& page_token) {
+    httplib::Params params;
+    if (!start.empty()) {
+        params.insert({"start", start});
+    }
+    if (!end.empty()) {
+        params.insert({"end", end});
+    }
+    if (limit > 0) {
+        params.insert({"limit", std::to_string(limit)});
+    }
+    if (!page_token.empty()) {
+        params.insert({"page_token", page_token});
+    }
+    return params;
 }
 
 httplib::Headers makeHeaders(const Environment& environment) {
@@ -74,97 +144,6 @@ httplib::Headers makeHeaders(const Environment& environment) {
     };
 }
 
-// ----- Outer-envelope walk helpers ----------------------------------------
-// These wrap the dispatcher pattern that the old RapidJSON path implemented
-// inline: parse the top-level body, drill into a nested object/array, hand
-// each element's JSON to the corresponding model's fromJSON(string).
-
-template <class T>
-Status walkArrayInto(const glz::generic_u64& root, std::vector<T>& out) {
-    if (!root.is_array()) {
-        return Status(1, "Expected JSON array at root");
-    }
-    for (const glz::generic_u64& elem : root.get_array()) {
-        T item;
-        if (Status s = item.fromJSON(json_detail::write(elem)); !s.ok()) {
-            return s;
-        }
-        out.push_back(std::move(item));
-    }
-    return Status();
-}
-
-template <class T>
-Status walkArrayInto(const glz::generic_u64& root, std::string_view key, std::vector<T>& out) {
-    if (!root.is_object()) {
-        return Status();  // nothing to do; preserve previous lenient behaviour
-    }
-    const glz::generic_u64::object_t& obj = root.get_object();
-    glz::generic_u64::object_t::const_iterator it = obj.find(key);
-    if (it == obj.end() || !it->second.is_array()) {
-        return Status();
-    }
-    for (const glz::generic_u64& elem : it->second.get_array()) {
-        T item;
-        if (Status s = item.fromJSON(json_detail::write(elem)); !s.ok()) {
-            return s;
-        }
-        out.push_back(std::move(item));
-    }
-    return Status();
-}
-
-template <class T>
-Status walkObjectIntoMap(const glz::generic_u64& root, std::string_view key, std::map<std::string, T>& out) {
-    if (!root.is_object()) {
-        return Status();
-    }
-    const glz::generic_u64::object_t& obj = root.get_object();
-    glz::generic_u64::object_t::const_iterator it = obj.find(key);
-    if (it == obj.end() || !it->second.is_object()) {
-        return Status();
-    }
-    for (const auto& [sym, val] : it->second.get_object()) {
-        T item;
-        if (Status s = item.fromJSON(json_detail::write(val)); !s.ok()) {
-            return s;
-        }
-        out[sym] = std::move(item);
-    }
-    return Status();
-}
-
-// Extract a nested object-typed field's JSON string back out, if present
-// and an object.
-std::optional<std::string> extractSubObjectJson(const glz::generic_u64& root, std::string_view key) {
-    if (!root.is_object()) {
-        return std::nullopt;
-    }
-    const glz::generic_u64::object_t& obj = root.get_object();
-    glz::generic_u64::object_t::const_iterator it = obj.find(key);
-    if (it == obj.end() || !it->second.is_object()) {
-        return std::nullopt;
-    }
-    return json_detail::write(it->second);
-}
-
-bool extractStringField(const glz::generic_u64& root, std::string_view key, std::string& out) {
-    if (!root.is_object()) {
-        return false;
-    }
-    return json_detail::obj_get_string(root.get_object(), key, out);
-}
-
-/**
- * @brief Parse an API error from a non-200 HTTP response.
- *
- * Alpaca API error responses typically have the format:
- * {"code": 40010000, "message": "error description"}
- *
- * @param status_code HTTP status code
- * @param body Response body (JSON)
- * @return APIError with parsed details or generic error
- */
 APIError parseAPIError(int status_code, const std::string& body) {
     int api_code = 0;
     std::string message = body;
@@ -178,78 +157,302 @@ APIError parseAPIError(int status_code, const std::string& body) {
         }
         std::string parsed_msg;
         if (json_detail::obj_get_string(obj, "message", parsed_msg)) {
-            message = parsed_msg;
+            message = std::move(parsed_msg);
         }
     }
 
-    return APIError(status_code, api_code, message, body);
+    return {status_code, api_code, std::move(message), body};
 }
 
-/**
- * @brief Create a Status from an API error response.
- */
 Status makeErrorStatus(const std::string& endpoint, int status_code, const std::string& body) {
-    APIError err = parseAPIError(status_code, body);
-    std::ostringstream ss;
-    ss << "Call to " << endpoint << " failed: " << err.what();
-    return Status(1, ss.str());
+    const APIError err = parseAPIError(status_code, body);
+    return {1, "Call to " + endpoint + " failed: " + err.what()};
 }
+
+std::string makeCryptoUrl(const std::string& path, CryptoFeed feed) {
+    return "/v1beta3/crypto/" + cryptoFeedToString(feed) + path;
+}
+
+std::string makeWatchlistBody(const std::string& name, const std::vector<std::string>& symbols) {
+    glz::generic_u64 body_obj = glz::generic_u64::object_t{};
+    glz::generic_u64::object_t& obj = body_obj.get_object();
+    obj["name"] = name;
+    glz::generic_u64 arr = glz::generic_u64::array_t{};
+    glz::generic_u64::array_t& items = arr.get_array();
+    items.reserve(symbols.size());
+    for (const std::string& symbol : symbols) {
+        items.emplace_back(symbol);
+    }
+    obj["symbols"] = std::move(arr);
+    std::string out;
+    (void)glz::write_json(body_obj, out);
+    return out;
+}
+
 }  // namespace
+
+struct Client::TransportPool {
+    struct IdleClient {
+        std::unique_ptr<ConfiguredClient> client;
+        std::chrono::steady_clock::time_point last_used;
+    };
+
+    struct HostPool {
+        std::string base_url;
+        std::mutex mutex;
+        std::vector<IdleClient> idle;
+    };
+
+    class ScopedLease {
+    public:
+        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client, bool reused)
+            : pool_(pool), client_(std::move(client)), reused_(reused) {}
+
+        ~ScopedLease() noexcept {
+            if (client_ == nullptr) {
+                return;
+            }
+            try {
+                const std::lock_guard<std::mutex> lock(pool_.mutex);
+                if (pool_.idle.size() < kMaxIdleClientsPerHost) {
+                    pool_.idle.push_back(IdleClient{std::move(client_), std::chrono::steady_clock::now()});
+                }
+            } catch (...) {
+                client_.reset();
+            }
+        }
+
+        ScopedLease(const ScopedLease&) = delete;
+        ScopedLease& operator=(const ScopedLease&) = delete;
+
+        ConfiguredClient& get() { return *client_; }
+        bool reused() const noexcept { return reused_; }
+        void discard() { client_.reset(); }
+
+    private:
+        HostPool& pool_;
+        std::unique_ptr<ConfiguredClient> client_;
+        bool reused_ = false;
+    };
+
+    explicit TransportPool(const Environment& env) : environment(env), headers(makeHeaders(env)) {
+        trading.base_url = env.getTradingBaseURL();
+        trading.idle.reserve(kMaxIdleClientsPerHost);
+        data.base_url = env.getDataBaseURL();
+        data.idle.reserve(kMaxIdleClientsPerHost);
+        broker.base_url = env.getBrokerBaseURL();
+        broker.idle.reserve(kMaxIdleClientsPerHost);
+    }
+
+    ~TransportPool() noexcept {
+        for (httplib::Headers::value_type& entry : headers) {
+            if (entry.first == "APCA-API-SECRET-KEY" && !entry.second.empty()) {
+                OPENSSL_cleanse(entry.second.data(), entry.second.size());
+                entry.second.clear();
+            }
+        }
+    }
+
+    TransportPool(const TransportPool&) = delete;
+    TransportPool& operator=(const TransportPool&) = delete;
+    TransportPool(TransportPool&&) = delete;
+    TransportPool& operator=(TransportPool&&) = delete;
+
+    HostPool& poolFor(HostKind host) {
+        switch (host) {
+            case HostKind::Trading:
+                return trading;
+            case HostKind::Data:
+                return data;
+            case HostKind::Broker:
+                return broker;
+        }
+        return trading;
+    }
+
+    ScopedLease acquire(HostKind host) {
+        HostPool& pool = poolFor(host);
+        std::unique_ptr<ConfiguredClient> client;
+        bool reused = false;
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+        {
+            const std::lock_guard<std::mutex> lock(pool.mutex);
+            std::erase_if(pool.idle,
+                          [now](const IdleClient& entry) { return (now - entry.last_used) > kIdleClientTtl; });
+            if (!pool.idle.empty()) {
+                client = std::move(pool.idle.back().client);
+                pool.idle.pop_back();
+                reused = true;
+            }
+        }
+        if (client == nullptr) {
+            client = std::make_unique<ConfiguredClient>(pool.base_url, environment);
+        }
+        return {pool, std::move(client), reused};
+    }
+
+    Expected<httplib::Response> send(HostKind host, HttpMethod method, const std::string& path,
+                                     const std::string& body = "") {
+        ScopedLease lease = acquire(host);
+        httplib::Result resp;
+        switch (method) {
+            case HttpMethod::Get:
+                resp = lease.get().getWithRetry(path, headers);
+                if (!resp && lease.reused()) {
+                    lease.discard();
+                    HostPool& pool = poolFor(host);
+                    ScopedLease fresh(pool, std::make_unique<ConfiguredClient>(pool.base_url, environment), false);
+                    resp = fresh.get().getWithRetry(path, headers);
+                    if (!resp) {
+                        fresh.discard();
+                        return std::unexpected<Status>(Status(1, "Call to " + path + " returned an empty response"));
+                    }
+                    return std::move(resp.value());
+                }
+                break;
+            case HttpMethod::Post:
+                resp = lease.get().Post(path, headers, body, kJSONContentType);
+                break;
+            case HttpMethod::Put:
+                resp = lease.get().Put(path, headers, body, kJSONContentType);
+                break;
+            case HttpMethod::Patch:
+                resp = lease.get().Patch(path, headers, body, kJSONContentType);
+                break;
+            case HttpMethod::Delete:
+                resp = lease.get().Delete(path, headers);
+                break;
+        }
+        if (!resp) {
+            lease.discard();
+            return std::unexpected<Status>(Status(1, "Call to " + path + " returned an empty response"));
+        }
+        return std::move(resp.value());
+    }
+
+    Expected<std::string> sendExpectStatus(HostKind host, HttpMethod method, const std::string& path,
+                                           const std::string& body = "", int alt_ok_status = 200) {
+        Expected<httplib::Response> resp = send(host, method, path, body);
+        if (!resp.has_value()) {
+            return std::unexpected<Status>(std::move(resp.error()));
+        }
+        if (resp->status != 200 && resp->status != alt_ok_status) {
+            return std::unexpected<Status>(makeErrorStatus(path, resp->status, resp->body));
+        }
+        return std::move(resp->body);
+    }
+
+    template <class T>
+    std::pair<Status, T> fetchModel(HostKind host, HttpMethod method, const std::string& path,
+                                    const std::string& body = "") {
+        T model;
+        Expected<std::string> payload = sendExpectStatus(host, method, path, body);
+        if (!payload.has_value()) {
+            return std::make_pair(std::move(payload.error()), std::move(model));
+        }
+        Status status = model.fromJSON(*payload);
+        return std::make_pair(std::move(status), std::move(model));
+    }
+
+    template <class T>
+    std::pair<Status, std::vector<T>> fetchRootArray(HostKind host, HttpMethod method, const std::string& path,
+                                                     const char* label, const char* item_tag, int alt_ok_status = 200) {
+        std::vector<T> items;
+        Expected<std::string> payload = sendExpectStatus(host, method, path, "", alt_ok_status);
+        if (!payload.has_value()) {
+            return std::make_pair(std::move(payload.error()), std::move(items));
+        }
+        glz::generic_u64 root{};
+        if (Status parse_status = json_detail::parseJsonRoot(*payload, label, root); !parse_status.ok()) {
+            return std::make_pair(std::move(parse_status), std::move(items));
+        }
+        Status walk_status = json_detail::parseRootArray(root, item_tag, items);
+        return std::make_pair(std::move(walk_status), std::move(items));
+    }
+
+    template <class T>
+    std::pair<Status, std::map<std::string, T>> fetchObjectMap(HostKind host, const std::string& path,
+                                                               std::string_view key, const char* label,
+                                                               const char* item_tag) {
+        std::map<std::string, T> items;
+        Expected<std::string> payload = sendExpectStatus(host, HttpMethod::Get, path);
+        if (!payload.has_value()) {
+            return std::make_pair(std::move(payload.error()), std::move(items));
+        }
+        glz::generic_u64 root{};
+        if (Status parse_status = json_detail::parseJsonRoot(*payload, label, root); !parse_status.ok()) {
+            return std::make_pair(std::move(parse_status), std::move(items));
+        }
+        if (!root.is_object()) {
+            return std::make_pair(Status(1, std::string("Expected JSON object for ") + label), std::move(items));
+        }
+        Status walk_status = json_detail::parseObjectMap(root.get_object(), key, item_tag, items);
+        if (!walk_status.ok()) {
+            return std::make_pair(std::move(walk_status), std::move(items));
+        }
+        return std::make_pair(Status(), std::move(items));
+    }
+
+    template <class T>
+    std::pair<Status, T> fetchCryptoSingle(const std::string& endpoint, const std::string& outer_key,
+                                           const std::string& symbol, const char* item_tag,
+                                           const std::string& not_found_msg, CryptoFeed feed) {
+        T model;
+        const std::string url = makeCryptoUrl(endpoint + "?symbols=" + encodeComponent(symbol), feed);
+        Expected<std::string> payload = sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
+        if (!payload.has_value()) {
+            return std::make_pair(std::move(payload.error()), std::move(model));
+        }
+        Status status =
+            json_detail::parseSymbolFromObjectMap(*payload, outer_key, symbol, item_tag, model, not_found_msg);
+        return std::make_pair(std::move(status), std::move(model));
+    }
+
+    template <class T>
+    std::pair<Status, std::map<std::string, T>> fetchCryptoMulti(const std::string& endpoint,
+                                                                 const std::string& outer_key,
+                                                                 const std::vector<std::string>& symbols,
+                                                                 const char* label, const char* item_tag,
+                                                                 CryptoFeed feed) {
+        const std::string url =
+            makeCryptoUrl(endpoint + "?" + httplib::detail::params_to_query_str({{"symbols", joinCSV(symbols)}}), feed);
+        return fetchObjectMap<T>(HostKind::Data, url, outer_key, label, item_tag);
+    }
+
+    Environment environment;
+    httplib::Headers headers;
+    HostPool trading;
+    HostPool data;
+    HostPool broker;
+};
 
 Client::Client(Environment& environment) {
     if (!environment.hasBeenParsed()) {
         if (Status s = environment.parse(); !s.ok()) {
-            std::cerr << "Error parsing the environment: " << s.getMessage() << std::endl;
+            std::cerr << "Error parsing the environment: " << s.getMessage() << '\n';
         }
     }
     environment_ = environment;
+    pool_ = std::make_shared<TransportPool>(environment_);
 }
+
+Client::Client(const Environment& environment)  // NOLINT(modernize-pass-by-value)
+    : environment_(environment), pool_(std::make_shared<TransportPool>(environment_)) {}
 
 // ==================== Account ====================
 
 std::pair<Status, Account> Client::getAccount() const {
-    Account account;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get("/v2/account", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/account returned an empty response"), account);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/account", resp->status, resp->body), account);
-    }
-
-    return std::make_pair(account.fromJSON(resp->body), account);
+    return pool_->fetchModel<Account>(HostKind::Trading, HttpMethod::Get, "/v2/account");
 }
 
 std::pair<Status, AccountConfigurations> Client::getAccountConfigurations() const {
-    AccountConfigurations account_configurations;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get("/v2/account/configurations", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/account/configurations returned an empty response"),
-                              account_configurations);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/account/configurations", resp->status, resp->body),
-                              account_configurations);
-    }
-
-    return std::make_pair(account_configurations.fromJSON(resp->body), account_configurations);
+    return pool_->fetchModel<AccountConfigurations>(HostKind::Trading, HttpMethod::Get, "/v2/account/configurations");
 }
 
 std::pair<Status, AccountConfigurations> Client::updateAccountConfigurations(bool no_shorting,
                                                                              const std::string& dtbp_check,
                                                                              const std::string& trade_confirm_email,
                                                                              bool suspend_trade) const {
-    AccountConfigurations account_configurations;
-
-    // Build the patch body via Glaze. Using a glz::generic_u64 ordered_map
-    // matches the field order the previous RapidJSON Writer emitted; the
-    // server doesn't care about key order but log diffs stay readable.
     glz::generic_u64 body_obj = glz::generic_u64::object_t{};
     glz::generic_u64::object_t& obj = body_obj.get_object();
     obj["no_shorting"] = no_shorting;
@@ -258,21 +461,8 @@ std::pair<Status, AccountConfigurations> Client::updateAccountConfigurations(boo
     obj["suspend_trade"] = suspend_trade;
     std::string body;
     (void)glz::write_json(body_obj, body);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp =
-        client.Patch("/v2/account/configurations", makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/account/configurations returned an empty response"),
-                              account_configurations);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/account/configurations", resp->status, resp->body),
-                              account_configurations);
-    }
-
-    return std::make_pair(account_configurations.fromJSON(resp->body), account_configurations);
+    return pool_->fetchModel<AccountConfigurations>(HostKind::Trading, HttpMethod::Patch, "/v2/account/configurations",
+                                                    body);
 }
 
 std::pair<Status, std::vector<std::variant<TradeActivity, NonTradeActivity>>> Client::getAccountActivity(
@@ -281,118 +471,68 @@ std::pair<Status, std::vector<std::variant<TradeActivity, NonTradeActivity>>> Cl
 
     std::string url = "/v2/account/activities";
     if (!activity_types.empty()) {
-        std::string query_string;
-        for (size_t i = 0; i < activity_types.size(); ++i) {
-            query_string += activity_types[i];
-            query_string += ",";
-        }
-        query_string.pop_back();
-        url += "?activity_types=" + query_string;
+        url += "?activity_types=" + encodeComponent(joinCSV(activity_types));
     }
 
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), activities);
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Get, url);
+    if (!payload.has_value()) {
+        return std::make_pair(std::move(payload.error()), std::move(activities));
     }
 
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), activities);
-    }
-
-    // Activities is an array of mixed-typed records discriminated by the
-    // "activity_type" field. Walk the array element-by-element, dispatch
-    // to the appropriate model. Glaze's tagged-union support would fit
-    // here once we hoist the activity_type → model mapping into a
-    // glz::meta with a discriminator tag, but the activity_type strings
-    // are open-ended ("FILL", "DIV", "INT", "JNL", ...) and only "FILL"
-    // dispatches to TradeActivity, so the explicit switch stays cheaper.
     glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing activities JSON"), activities);
+    if (Status s = json_detail::parseJsonRoot(*payload, "activities", root); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(activities));
     }
     if (!root.is_array()) {
-        return std::make_pair(Status(1, "Expected array of activities"), activities);
-    }
-    for (const glz::generic_u64& elem : root.get_array()) {
-        if (!elem.is_object()) {
-            return std::make_pair(Status(1, "Activity entry wasn't an object"), activities);
-        }
-        std::string activity_type;
-        if (!json_detail::obj_get_string(elem.get_object(), "activity_type", activity_type)) {
-            return std::make_pair(Status(1, "Activity didn't have activity_type attribute"), activities);
-        }
-        std::string entry_json = json_detail::write(elem);
-        if (activity_type == "FILL") {
-            TradeActivity activity;
-            if (Status status = activity.fromJSON(entry_json); !status.ok()) {
-                return std::make_pair(status, activities);
-            }
-            activities.push_back(activity);
-        } else {
-            NonTradeActivity activity;
-            if (Status status = activity.fromJSON(entry_json); !status.ok()) {
-                return std::make_pair(status, activities);
-            }
-            activities.push_back(activity);
-        }
+        return std::make_pair(Status(1, "Expected array of activities"), std::move(activities));
     }
 
-    return std::make_pair(Status(), activities);
+    const glz::generic_u64::array_t& arr = root.get_array();
+    activities.reserve(arr.size());
+    for (const glz::generic_u64& elem : arr) {
+        if (!elem.is_object()) {
+            return std::make_pair(Status(1, "Activity entry wasn't an object"), std::move(activities));
+        }
+        const glz::generic_u64::object_t& obj = elem.get_object();
+        std::string activity_type;
+        if (!json_detail::obj_get_string(obj, "activity_type", activity_type)) {
+            return std::make_pair(Status(1, "Activity didn't have activity_type attribute"), std::move(activities));
+        }
+        if (activity_type == "FILL") {
+            TradeActivity activity;
+            if (Status s = json_detail::parseObject(obj, activity); !s.ok()) {
+                return std::make_pair(std::move(s), std::move(activities));
+            }
+            activities.emplace_back(std::move(activity));
+        } else {
+            NonTradeActivity activity;
+            if (Status s = json_detail::parseObject(obj, activity); !s.ok()) {
+                return std::make_pair(std::move(s), std::move(activities));
+            }
+            activities.emplace_back(std::move(activity));
+        }
+    }
+    return std::make_pair(Status(), std::move(activities));
 }
 
 // ==================== Orders ====================
 
 std::pair<Status, Order> Client::getOrder(const std::string& id, bool nested) const {
-    Order order;
-
     std::string url = "/v2/orders/" + encodeComponent(id);
     if (nested) {
         url += "?nested=true";
     }
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), order);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), order);
-    }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    return pool_->fetchModel<Order>(HostKind::Trading, HttpMethod::Get, url);
 }
 
 std::pair<Status, Order> Client::getOrderByClientOrderID(const std::string& client_order_id) const {
-    Order order;
-
-    std::string url = "/v2/orders:by_client_order_id?client_order_id=" + encodeComponent(client_order_id);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), order);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), order);
-    }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    const std::string url = "/v2/orders:by_client_order_id?client_order_id=" + encodeComponent(client_order_id);
+    return pool_->fetchModel<Order>(HostKind::Trading, HttpMethod::Get, url);
 }
 
 std::pair<Status, std::vector<Order>> Client::getOrders(ActionStatus status, int limit, const std::string& after,
                                                         const std::string& until, OrderDirection direction,
                                                         bool nested) const {
-    std::vector<Order> orders;
-
     httplib::Params params{
         {"status", actionStatusToString(status)},
         {"limit", std::to_string(limit)},
@@ -407,29 +547,16 @@ std::pair<Status, std::vector<Order>> Client::getOrders(ActionStatus status, int
     if (nested) {
         params.insert({"nested", "true"});
     }
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    std::string url = "/v2/orders?" + query_string;
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), orders);
-    }
+    return pool_->fetchRootArray<Order>(HostKind::Trading, HttpMethod::Get, appendQuery("/v2/orders", params), "orders",
+                                        "order");
+}
 
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), orders);
+std::pair<Status, Order> Client::submitOrder(const OrderRequest& request) const {
+    Expected<std::string> body = serializeOrderRequest(request);
+    if (!body.has_value()) {
+        return std::make_pair(std::move(body.error()), Order{});
     }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing orders JSON"), orders);
-    }
-    if (Status s = walkArrayInto(root, orders); !s.ok()) {
-        return std::make_pair(s, orders);
-    }
-
-    return std::make_pair(Status(), orders);
+    return pool_->fetchModel<Order>(HostKind::Trading, HttpMethod::Post, "/v2/orders", *body);
 }
 
 std::pair<Status, Order> Client::submitOrder(const std::string& symbol, int quantity, OrderSide side, OrderType type,
@@ -438,551 +565,230 @@ std::pair<Status, Order> Client::submitOrder(const std::string& symbol, int quan
                                              const std::string& client_order_id, OrderClass order_class,
                                              TakeProfitParams* take_profit_params, StopLossParams* stop_loss_params,
                                              const std::string& trail_price, const std::string& trail_percent) const {
-    Order order;
-
-    glz::generic_u64 body_obj = glz::generic_u64::object_t{};
-    glz::generic_u64::object_t& obj = body_obj.get_object();
-    obj["symbol"] = symbol;
-    obj["qty"] = static_cast<double>(quantity);  // serialised as integer below; v2 API accepts numeric qty for shares
-    obj["side"] = orderSideToString(side);
-    obj["type"] = orderTypeToString(type);
-    obj["time_in_force"] = orderTimeInForceToString(tif);
-
-    if (!limit_price.empty()) {
-        obj["limit_price"] = limit_price;
-    }
-    if (!stop_price.empty()) {
-        obj["stop_price"] = stop_price;
-    }
-    if (!trail_price.empty()) {
-        obj["trail_price"] = trail_price;
-    }
-    if (!trail_percent.empty()) {
-        obj["trail_percent"] = trail_percent;
-    }
-    if (extended_hours) {
-        obj["extended_hours"] = extended_hours;
-    }
-    if (!client_order_id.empty()) {
-        obj["client_order_id"] = client_order_id;
-    }
-    if (order_class != OrderClass::Simple) {
-        obj["order_class"] = orderClassToString(order_class);
-    }
-
+    OrderRequest req;
+    req.symbol = symbol;
+    req.qty = std::to_string(quantity);
+    req.side = side;
+    req.type = type;
+    req.time_in_force = tif;
+    req.limit_price = limit_price;
+    req.stop_price = stop_price;
+    req.extended_hours = extended_hours;
+    req.client_order_id = client_order_id;
+    req.order_class = order_class;
+    req.trail_price = trail_price;
+    req.trail_percent = trail_percent;
     if (take_profit_params != nullptr) {
-        glz::generic_u64 tp = glz::generic_u64::object_t{};
-        glz::generic_u64::object_t& tp_obj = tp.get_object();
-        if (!take_profit_params->limitPrice.empty()) {
-            tp_obj["limit_price"] = take_profit_params->limitPrice;
-        }
-        obj["take_profit"] = std::move(tp);
+        req.take_profit = *take_profit_params;
     }
-
     if (stop_loss_params != nullptr) {
-        glz::generic_u64 sl = glz::generic_u64::object_t{};
-        glz::generic_u64::object_t& sl_obj = sl.get_object();
-        if (!stop_loss_params->limitPrice.empty()) {
-            sl_obj["limit_price"] = stop_loss_params->limitPrice;
-        }
-        if (!stop_loss_params->stopPrice.empty()) {
-            sl_obj["stop_price"] = stop_loss_params->stopPrice;
-        }
-        obj["stop_loss"] = std::move(sl);
+        req.stop_loss = *stop_loss_params;
     }
-
-    std::string body;
-    (void)glz::write_json(body_obj, body);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Post("/v2/orders", makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/orders returned an empty response"), order);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/orders", resp->status, resp->body), order);
-    }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    return submitOrder(req);
 }
 
 std::pair<Status, Order> Client::submitNotionalOrder(const std::string& symbol, const std::string& notional,
                                                      OrderSide side, OrderType type, OrderTimeInForce tif,
                                                      const std::string& limit_price, bool extended_hours,
                                                      const std::string& client_order_id) const {
-    Order order;
+    OrderRequest req;
+    req.symbol = symbol;
+    req.notional = notional;
+    req.side = side;
+    req.type = type;
+    req.time_in_force = tif;
+    req.limit_price = limit_price;
+    req.extended_hours = extended_hours;
+    req.client_order_id = client_order_id;
+    return submitOrder(req);
+}
 
-    glz::generic_u64 body_obj = glz::generic_u64::object_t{};
-    glz::generic_u64::object_t& obj = body_obj.get_object();
-    obj["symbol"] = symbol;
-    obj["notional"] = notional;
-    obj["side"] = orderSideToString(side);
-    obj["type"] = orderTypeToString(type);
-    obj["time_in_force"] = orderTimeInForceToString(tif);
-    if (!limit_price.empty()) {
-        obj["limit_price"] = limit_price;
+std::pair<Status, Order> Client::replaceOrder(const std::string& id, const ReplaceOrderRequest& request) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Order ID must be non-empty"), Order{});
     }
-    if (extended_hours) {
-        obj["extended_hours"] = extended_hours;
+    Expected<std::string> body = serializeReplaceOrderRequest(request);
+    if (!body.has_value()) {
+        return std::make_pair(std::move(body.error()), Order{});
     }
-    if (!client_order_id.empty()) {
-        obj["client_order_id"] = client_order_id;
-    }
-    std::string body;
-    (void)glz::write_json(body_obj, body);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Post("/v2/orders", makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/orders returned an empty response"), order);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/orders", resp->status, resp->body), order);
-    }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    return pool_->fetchModel<Order>(HostKind::Trading, HttpMethod::Patch, "/v2/orders/" + encodeComponent(id), *body);
 }
 
 std::pair<Status, Order> Client::replaceOrder(const std::string& id, int quantity, OrderTimeInForce tif,
                                               const std::string& limit_price, const std::string& stop_price,
                                               const std::string& client_order_id) const {
-    Order order;
-
-    glz::generic_u64 body_obj = glz::generic_u64::object_t{};
-    glz::generic_u64::object_t& obj = body_obj.get_object();
-    obj["qty"] = static_cast<double>(quantity);
-    obj["time_in_force"] = orderTimeInForceToString(tif);
-    if (!limit_price.empty()) {
-        obj["limit_price"] = limit_price;
-    }
-    if (!stop_price.empty()) {
-        obj["stop_price"] = stop_price;
-    }
-    if (!client_order_id.empty()) {
-        obj["client_order_id"] = client_order_id;
-    }
-    std::string body;
-    (void)glz::write_json(body_obj, body);
-
-    std::string url = "/v2/orders/" + encodeComponent(id);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Patch(url.c_str(), makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), order);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), order);
-    }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    ReplaceOrderRequest req;
+    req.qty = std::to_string(quantity);
+    req.time_in_force = tif;
+    req.limit_price = limit_price;
+    req.stop_price = stop_price;
+    req.client_order_id = client_order_id;
+    return replaceOrder(id, req);
 }
 
 std::pair<Status, std::vector<Order>> Client::cancelOrders() const {
-    std::vector<Order> orders;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Delete("/v2/orders", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/orders returned an empty response"), orders);
-    }
-
-    if (resp->status != 200 && resp->status != 207) {
-        return std::make_pair(makeErrorStatus("/v2/orders", resp->status, resp->body), orders);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing orders JSON"), orders);
-    }
-    if (Status s = walkArrayInto(root, orders); !s.ok()) {
-        return std::make_pair(s, orders);
-    }
-
-    return std::make_pair(Status(), orders);
+    return pool_->fetchRootArray<Order>(HostKind::Trading, HttpMethod::Delete, "/v2/orders", "orders", "order", 207);
 }
 
 std::pair<Status, Order> Client::cancelOrder(const std::string& id) const {
-    Order order;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    std::string url = "/v2/orders/" + encodeComponent(id);
-    httplib::Result resp = client.Delete(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), order);
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Order ID must be non-empty"), Order{});
     }
-
+    const std::string url = "/v2/orders/" + encodeComponent(id);
+    Expected<httplib::Response> resp = pool_->send(HostKind::Trading, HttpMethod::Delete, url);
+    if (!resp.has_value()) {
+        return std::make_pair(std::move(resp.error()), Order{});
+    }
     if (resp->status == 204) {
         return getOrder(id);
     }
-
     if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), order);
+        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), Order{});
     }
-
-    return std::make_pair(order.fromJSON(resp->body), order);
+    Order order;
+    Status status = order.fromJSON(resp->body);
+    return std::make_pair(std::move(status), std::move(order));
 }
 
 // ==================== Positions ====================
 
 std::pair<Status, std::vector<Position>> Client::getPositions() const {
-    std::vector<Position> positions;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get("/v2/positions", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/positions returned an empty response"), positions);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/positions", resp->status, resp->body), positions);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing positions JSON"), positions);
-    }
-    if (Status s = walkArrayInto(root, positions); !s.ok()) {
-        return std::make_pair(s, positions);
-    }
-
-    return std::make_pair(Status(), positions);
+    return pool_->fetchRootArray<Position>(HostKind::Trading, HttpMethod::Get, "/v2/positions", "positions",
+                                           "position");
 }
 
 std::pair<Status, Position> Client::getPosition(const std::string& symbol) const {
-    Position position;
-
-    std::string url = "/v2/positions/" + encodeComponent(symbol);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), position);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), position);
-    }
-
-    return std::make_pair(position.fromJSON(resp->body), position);
+    return pool_->fetchModel<Position>(HostKind::Trading, HttpMethod::Get, "/v2/positions/" + encodeComponent(symbol));
 }
 
 std::pair<Status, std::vector<Position>> Client::closePositions() const {
-    std::vector<Position> positions;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Delete("/v2/positions", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/positions returned an empty response"), positions);
-    }
-
-    if (resp->status != 200 && resp->status != 207) {
-        return std::make_pair(makeErrorStatus("/v2/positions", resp->status, resp->body), positions);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing positions JSON"), positions);
-    }
-    if (Status s = walkArrayInto(root, positions); !s.ok()) {
-        return std::make_pair(s, positions);
-    }
-
-    return std::make_pair(Status(), positions);
+    return pool_->fetchRootArray<Position>(HostKind::Trading, HttpMethod::Delete, "/v2/positions", "positions",
+                                           "position", 207);
 }
 
 std::pair<Status, Position> Client::closePosition(const std::string& symbol) const {
-    Position position;
+    return closePosition(symbol, "", "");
+}
 
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    std::string url = "/v2/positions/" + encodeComponent(symbol);
-    httplib::Result resp = client.Delete(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), position);
+std::pair<Status, Position> Client::closePosition(const std::string& symbol, const std::string& qty,
+                                                  const std::string& percentage) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Position symbol must be non-empty"), Position{});
     }
-
+    if (!qty.empty() && !percentage.empty()) {
+        return std::make_pair(Status(1, "closePosition cannot specify both qty and percentage"), Position{});
+    }
+    if (!qty.empty() && !detail::isValidPositiveDecimal(qty)) {
+        return std::make_pair(Status(1, "closePosition qty must be a positive decimal string"), Position{});
+    }
+    if (!percentage.empty() && !detail::isValidPercentage(percentage)) {
+        return std::make_pair(Status(1, "closePosition percentage must be a positive percentage <= 100"), Position{});
+    }
+    httplib::Params params;
+    if (!qty.empty()) {
+        params.insert({"qty", qty});
+    }
+    if (!percentage.empty()) {
+        params.insert({"percentage", percentage});
+    }
+    const std::string url = appendQuery("/v2/positions/" + encodeComponent(symbol), params);
+    Expected<httplib::Response> resp = pool_->send(HostKind::Trading, HttpMethod::Delete, url);
+    if (!resp.has_value()) {
+        return std::make_pair(std::move(resp.error()), Position{});
+    }
     if (resp->status == 204) {
         return getPosition(symbol);
     }
-
     if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), position);
+        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), Position{});
     }
+    Position position;
+    Status status = position.fromJSON(resp->body);
+    return std::make_pair(std::move(status), std::move(position));
+}
 
-    return std::make_pair(position.fromJSON(resp->body), position);
+Status Client::exerciseOptionPosition(const std::string& symbol_or_contract_id) const {
+    if (symbol_or_contract_id.empty()) {
+        return {1, "Option symbol or contract ID must be non-empty"};
+    }
+    const std::string url = "/v2/positions/" + encodeComponent(symbol_or_contract_id) + "/exercise";
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Post, url, "", 204);
+    if (!payload.has_value()) {
+        return std::move(payload.error());
+    }
+    return Status();
 }
 
 // ==================== Assets ====================
 
 std::pair<Status, std::vector<Asset>> Client::getAssets(ActionStatus asset_status, AssetClass asset_class) const {
-    std::vector<Asset> assets;
-
-    httplib::Params params{
+    const httplib::Params params{
         {"status", actionStatusToString(asset_status)},
         {"asset_class", assetClassToString(asset_class)},
     };
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/assets?" + query_string;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), assets);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), assets);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing assets JSON"), assets);
-    }
-    if (Status s = walkArrayInto(root, assets); !s.ok()) {
-        return std::make_pair(s, assets);
-    }
-
-    return std::make_pair(Status(), assets);
+    return pool_->fetchRootArray<Asset>(HostKind::Trading, HttpMethod::Get, appendQuery("/v2/assets", params), "assets",
+                                        "asset");
 }
 
 std::pair<Status, Asset> Client::getAsset(const std::string& symbol) const {
-    Asset asset;
-
-    std::string url = "/v2/assets/" + encodeComponent(symbol);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), asset);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), asset);
-    }
-
-    return std::make_pair(asset.fromJSON(resp->body), asset);
+    return pool_->fetchModel<Asset>(HostKind::Trading, HttpMethod::Get, "/v2/assets/" + encodeComponent(symbol));
 }
 
 // ==================== Clock & Calendar ====================
 
 std::pair<Status, Clock> Client::getClock() const {
-    Clock clock;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get("/v2/clock", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/clock returned an empty response"), clock);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/clock", resp->status, resp->body), clock);
-    }
-
-    return std::make_pair(clock.fromJSON(resp->body), clock);
+    return pool_->fetchModel<Clock>(HostKind::Trading, HttpMethod::Get, "/v2/clock");
 }
 
 std::pair<Status, std::vector<Date>> Client::getCalendar(const std::string& start, const std::string& end) const {
-    std::vector<Date> dates;
-
-    std::string url = "/v2/calendar?start=" + encodeComponent(start) + "&end=" + encodeComponent(end);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), dates);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), dates);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing calendar JSON"), dates);
-    }
-    if (Status s = walkArrayInto(root, dates); !s.ok()) {
-        return std::make_pair(s, dates);
-    }
-
-    return std::make_pair(Status(), dates);
+    const std::string url = "/v2/calendar?start=" + encodeComponent(start) + "&end=" + encodeComponent(end);
+    return pool_->fetchRootArray<Date>(HostKind::Trading, HttpMethod::Get, url, "calendar", "calendar date");
 }
 
 // ==================== Watchlists ====================
 
 std::pair<Status, std::vector<Watchlist>> Client::getWatchlists() const {
-    std::vector<Watchlist> watchlists;
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get("/v2/watchlists", makeHeaders(environment_));
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/watchlists returned an empty response"), watchlists);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/watchlists", resp->status, resp->body), watchlists);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing watchlists JSON"), watchlists);
-    }
-    if (Status s = walkArrayInto(root, watchlists); !s.ok()) {
-        return std::make_pair(s, watchlists);
-    }
-
-    return std::make_pair(Status(), watchlists);
+    return pool_->fetchRootArray<Watchlist>(HostKind::Trading, HttpMethod::Get, "/v2/watchlists", "watchlists",
+                                            "watchlist");
 }
 
 std::pair<Status, Watchlist> Client::getWatchlist(const std::string& id) const {
-    Watchlist watchlist;
-
-    std::string url = "/v2/watchlists/" + encodeComponent(id);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), watchlist);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), watchlist);
-    }
-
-    return std::make_pair(watchlist.fromJSON(resp->body), watchlist);
+    return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Get, "/v2/watchlists/" + encodeComponent(id));
 }
-
-namespace {
-// Helper: build {"name": <name>, "symbols": [<symbols>]} body
-std::string makeWatchlistBody(const std::string& name, const std::vector<std::string>& symbols) {
-    glz::generic_u64 body_obj = glz::generic_u64::object_t{};
-    glz::generic_u64::object_t& obj = body_obj.get_object();
-    obj["name"] = name;
-    glz::generic_u64 arr = glz::generic_u64::array_t{};
-    glz::generic_u64::array_t& a = arr.get_array();
-    for (const std::string& symbol : symbols) {
-        a.emplace_back(symbol);
-    }
-    obj["symbols"] = std::move(arr);
-    std::string out;
-    (void)glz::write_json(body_obj, out);
-    return out;
-}
-}  // namespace
 
 std::pair<Status, Watchlist> Client::createWatchlist(const std::string& name,
                                                      const std::vector<std::string>& symbols) const {
-    Watchlist watchlist;
-
-    std::string body = makeWatchlistBody(name, symbols);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Post("/v2/watchlists", makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        return std::make_pair(Status(1, "Call to /v2/watchlists returned an empty response"), watchlist);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus("/v2/watchlists", resp->status, resp->body), watchlist);
-    }
-
-    return std::make_pair(watchlist.fromJSON(resp->body), watchlist);
+    return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Post, "/v2/watchlists",
+                                        makeWatchlistBody(name, symbols));
 }
 
 std::pair<Status, Watchlist> Client::updateWatchlist(const std::string& id, const std::string& name,
                                                      const std::vector<std::string>& symbols) const {
-    Watchlist watchlist;
-
-    std::string body = makeWatchlistBody(name, symbols);
-
-    std::string url = "/v2/watchlists/" + encodeComponent(id);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Put(url.c_str(), makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), watchlist);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), watchlist);
-    }
-
-    return std::make_pair(watchlist.fromJSON(resp->body), watchlist);
+    return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Put, "/v2/watchlists/" + encodeComponent(id),
+                                        makeWatchlistBody(name, symbols));
 }
 
 Status Client::deleteWatchlist(const std::string& id) const {
-    std::string url = "/v2/watchlists/" + encodeComponent(id);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Delete(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return Status(1, ss.str());
-    }
-
-    if (resp->status != 200 && resp->status != 204) {
-        return makeErrorStatus(url, resp->status, resp->body);
+    const std::string url = "/v2/watchlists/" + encodeComponent(id);
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Delete, url, "", 204);
+    if (!payload.has_value()) {
+        return std::move(payload.error());
     }
     return Status();
 }
 
 std::pair<Status, Watchlist> Client::addSymbolToWatchlist(const std::string& id, const std::string& symbol) const {
-    Watchlist watchlist;
-
     glz::generic_u64 body_obj = glz::generic_u64::object_t{};
     body_obj.get_object()["symbol"] = symbol;
     std::string body;
     (void)glz::write_json(body_obj, body);
-
-    std::string url = "/v2/watchlists/" + encodeComponent(id);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Post(url.c_str(), makeHeaders(environment_), body, kJSONContentType);
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), watchlist);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), watchlist);
-    }
-
-    return std::make_pair(watchlist.fromJSON(resp->body), watchlist);
+    return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Post, "/v2/watchlists/" + encodeComponent(id),
+                                        body);
 }
 
 std::pair<Status, Watchlist> Client::removeSymbolFromWatchlist(const std::string& id, const std::string& symbol) const {
-    Watchlist watchlist;
-
-    std::string url = "/v2/watchlists/" + encodeComponent(id) + "/" + encodeComponent(symbol);
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Delete(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), watchlist);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), watchlist);
-    }
-    return std::make_pair(watchlist.fromJSON(resp->body), watchlist);
+    const std::string url = "/v2/watchlists/" + encodeComponent(id) + "/" + encodeComponent(symbol);
+    return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Delete, url);
 }
 
 // ==================== Portfolio ====================
@@ -990,56 +796,21 @@ std::pair<Status, Watchlist> Client::removeSymbolFromWatchlist(const std::string
 std::pair<Status, PortfolioHistory> Client::getPortfolioHistory(const std::string& period, const std::string& timeframe,
                                                                 const std::string& date_end,
                                                                 bool extended_hours) const {
-    PortfolioHistory portfolio_history;
-
-    std::string query_string;
-
+    httplib::Params params;
     if (!period.empty()) {
-        if (!query_string.empty()) {
-            query_string += "&";
-        }
-        query_string += "period=" + period;
+        params.insert({"period", period});
     }
-
     if (!timeframe.empty()) {
-        if (!query_string.empty()) {
-            query_string += "&";
-        }
-        query_string += "timeframe=" + timeframe;
+        params.insert({"timeframe", timeframe});
     }
-
     if (!date_end.empty()) {
-        if (!query_string.empty()) {
-            query_string += "&";
-        }
-        query_string += "date_end=" + date_end;
+        params.insert({"date_end", date_end});
     }
-
     if (extended_hours) {
-        if (!query_string.empty()) {
-            query_string += "&";
-        }
-        query_string += "extended_hours=true";
+        params.insert({"extended_hours", "true"});
     }
-
-    if (!query_string.empty()) {
-        query_string = "?" + query_string;
-    }
-
-    std::string url = "/v2/account/portfolio/history" + query_string;
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), portfolio_history);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), portfolio_history);
-    }
-
-    return std::make_pair(portfolio_history.fromJSON(resp->body), portfolio_history);
+    return pool_->fetchModel<PortfolioHistory>(HostKind::Trading, HttpMethod::Get,
+                                               appendQuery("/v2/account/portfolio/history", params));
 }
 
 // ==================== Market Data (v2) ====================
@@ -1047,162 +818,30 @@ std::pair<Status, PortfolioHistory> Client::getPortfolioHistory(const std::strin
 std::pair<Status, Bars> Client::getBars(const std::vector<std::string>& symbols, const std::string& start,
                                         const std::string& end, const std::string& timeframe, unsigned int limit,
                                         const std::string& page_token) const {
-    Bars bars;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{
-        {"symbols", symbols_string},
-        {"timeframe", timeframe},
-        {"limit", std::to_string(limit)},
-    };
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-    std::string query_string = httplib::detail::params_to_query_str(params);
-
-    // Market Data API v2 endpoint
-    std::string url = "/v2/stocks/bars?" + query_string;
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), bars);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), bars);
-    }
-
-    return std::make_pair(bars.fromJSON(resp->body), bars);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    params.insert({"timeframe", timeframe});
+    return pool_->fetchModel<Bars>(HostKind::Data, HttpMethod::Get, appendQuery("/v2/stocks/bars", params));
 }
 
 std::pair<Status, LatestTrade> Client::getLatestTrade(const std::string& symbol) const {
-    LatestTrade latest_trade;
-
-    // Market Data API v2 endpoint
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/trades/latest";
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), latest_trade);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), latest_trade);
-    }
-
-    return std::make_pair(latest_trade.fromJSON(resp->body), latest_trade);
+    return pool_->fetchModel<LatestTrade>(HostKind::Data, HttpMethod::Get,
+                                          "/v2/stocks/" + encodeComponent(symbol) + "/trades/latest");
 }
 
 std::pair<Status, LatestQuote> Client::getLatestQuote(const std::string& symbol) const {
-    LatestQuote latest_quote;
-
-    // Market Data API v2 endpoint
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/quotes/latest";
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), latest_quote);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), latest_quote);
-    }
-
-    return std::make_pair(latest_quote.fromJSON(resp->body), latest_quote);
+    return pool_->fetchModel<LatestQuote>(HostKind::Data, HttpMethod::Get,
+                                          "/v2/stocks/" + encodeComponent(symbol) + "/quotes/latest");
 }
 
 std::pair<Status, std::map<std::string, Trade>> Client::getLatestTrades(const std::vector<std::string>& symbols) const {
-    std::map<std::string, Trade> trades;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url = "/v2/stocks/trades/latest?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}});
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), trades);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), trades);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing latest trades JSON"), trades);
-    }
-    if (Status s = walkObjectIntoMap(root, "trades", trades); !s.ok()) {
-        return std::make_pair(s, trades);
-    }
-
-    return std::make_pair(Status(), trades);
+    const std::string url = appendQuery("/v2/stocks/trades/latest", {{"symbols", joinCSV(symbols)}});
+    return pool_->fetchObjectMap<Trade>(HostKind::Data, url, "trades", "latest trades", "trade");
 }
 
 std::pair<Status, std::map<std::string, Quote>> Client::getLatestQuotes(const std::vector<std::string>& symbols) const {
-    std::map<std::string, Quote> quotes;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url = "/v2/stocks/quotes/latest?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}});
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), quotes);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), quotes);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing latest quotes JSON"), quotes);
-    }
-    if (Status s = walkObjectIntoMap(root, "quotes", quotes); !s.ok()) {
-        return std::make_pair(s, quotes);
-    }
-
-    return std::make_pair(Status(), quotes);
+    const std::string url = appendQuery("/v2/stocks/quotes/latest", {{"symbols", joinCSV(symbols)}});
+    return pool_->fetchObjectMap<Quote>(HostKind::Data, url, "quotes", "latest quotes", "quote");
 }
 
 // ==================== Corporate Actions ====================
@@ -1210,100 +849,33 @@ std::pair<Status, std::map<std::string, Quote>> Client::getLatestQuotes(const st
 std::pair<Status, std::vector<Announcement>> Client::getAnnouncements(
     const std::vector<std::string>& ca_types, const std::string& since, const std::string& until,
     const std::string& symbol, const std::string& cusip, const std::string& date_type) const {
-    std::vector<Announcement> announcements;
-
-    std::string query_string;
-
+    httplib::Params params;
     if (!ca_types.empty()) {
-        std::string types_string;
-        for (size_t i = 0; i < ca_types.size(); ++i) {
-            types_string += ca_types[i];
-            if (i < ca_types.size() - 1) {
-                types_string += ",";
-            }
-        }
-        query_string += "ca_types=" + types_string;
+        params.insert({"ca_types", joinCSV(ca_types)});
     }
-
     if (!since.empty()) {
-        if (!query_string.empty())
-            query_string += "&";
-        query_string += "since=" + since;
+        params.insert({"since", since});
     }
-
     if (!until.empty()) {
-        if (!query_string.empty())
-            query_string += "&";
-        query_string += "until=" + until;
+        params.insert({"until", until});
     }
-
     if (!symbol.empty()) {
-        if (!query_string.empty())
-            query_string += "&";
-        query_string += "symbol=" + symbol;
+        params.insert({"symbol", symbol});
     }
-
     if (!cusip.empty()) {
-        if (!query_string.empty())
-            query_string += "&";
-        query_string += "cusip=" + cusip;
+        params.insert({"cusip", cusip});
     }
-
     if (!date_type.empty()) {
-        if (!query_string.empty())
-            query_string += "&";
-        query_string += "date_type=" + date_type;
+        params.insert({"date_type", date_type});
     }
-
-    std::string url = "/v2/corporate_actions/announcements";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), announcements);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), announcements);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing announcements JSON"), announcements);
-    }
-    if (!root.is_array()) {
-        return std::make_pair(Status(1, "Expected array of announcements"), announcements);
-    }
-    if (Status s = walkArrayInto(root, announcements); !s.ok()) {
-        return std::make_pair(s, announcements);
-    }
-
-    return std::make_pair(Status(), announcements);
+    return pool_->fetchRootArray<Announcement>(HostKind::Trading, HttpMethod::Get,
+                                               appendQuery("/v2/corporate_actions/announcements", params),
+                                               "announcements", "announcement");
 }
 
 std::pair<Status, Announcement> Client::getAnnouncement(const std::string& id) const {
-    Announcement announcement;
-
-    std::string url = "/v2/corporate_actions/announcements/" + encodeComponent(id);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), announcement);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), announcement);
-    }
-
-    return std::make_pair(announcement.fromJSON(resp->body), announcement);
+    return pool_->fetchModel<Announcement>(HostKind::Trading, HttpMethod::Get,
+                                           "/v2/corporate_actions/announcements/" + encodeComponent(id));
 }
 
 // ==================== Options ====================
@@ -1313,8 +885,6 @@ std::pair<Status, OptionContracts> Client::getOptionContracts(
     const std::string& expiration_date_gte, const std::string& expiration_date_lte, const std::string& root_symbol,
     const std::string& type, const std::string& style, const std::string& strike_price_gte,
     const std::string& strike_price_lte, unsigned int limit, const std::string& page_token) const {
-    OptionContracts contracts;
-
     httplib::Params params;
     if (!underlying_symbols.empty()) {
         params.insert({"underlying_symbols", underlying_symbols});
@@ -1352,232 +922,98 @@ std::pair<Status, OptionContracts> Client::getOptionContracts(
     if (!page_token.empty()) {
         params.insert({"page_token", page_token});
     }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/options/contracts";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), contracts);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), contracts);
-    }
-
-    return std::make_pair(contracts.fromJSON(resp->body), contracts);
+    return pool_->fetchModel<OptionContracts>(HostKind::Trading, HttpMethod::Get,
+                                              appendQuery("/v2/options/contracts", params));
 }
 
 std::pair<Status, OptionContract> Client::getOptionContract(const std::string& symbol_or_id) const {
-    OptionContract contract;
-
-    std::string url = "/v2/options/contracts/" + encodeComponent(symbol_or_id);
-
-    ConfiguredClient client(environment_.getTradingBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), contract);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), contract);
-    }
-
-    return std::make_pair(contract.fromJSON(resp->body), contract);
+    return pool_->fetchModel<OptionContract>(HostKind::Trading, HttpMethod::Get,
+                                             "/v2/options/contracts/" + encodeComponent(symbol_or_id));
 }
 
-// ==================== Market Data - Snapshots ====================
+// ==================== Market Data - Snapshots & Latest Bars ====================
 
 std::pair<Status, Snapshot> Client::getSnapshot(const std::string& symbol) const {
-    Snapshot snapshot;
-
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/snapshot";
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), snapshot);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), snapshot);
-    }
-
-    return std::make_pair(snapshot.fromJSON(resp->body), snapshot);
+    return pool_->fetchModel<Snapshot>(HostKind::Data, HttpMethod::Get,
+                                       "/v2/stocks/" + encodeComponent(symbol) + "/snapshot");
 }
 
 std::pair<Status, std::map<std::string, Snapshot>> Client::getSnapshots(const std::vector<std::string>& symbols) const {
     std::map<std::string, Snapshot> snapshots;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
+    const std::string url = appendQuery("/v2/stocks/snapshots", {{"symbols", joinCSV(symbols)}});
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
+    if (!payload.has_value()) {
+        return std::make_pair(std::move(payload.error()), std::move(snapshots));
     }
-
-    std::string url = "/v2/stocks/snapshots?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}});
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), snapshots);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), snapshots);
-    }
-
-    // Response is object keyed by symbol (no "snapshots" wrapper here).
     glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing snapshots JSON"), snapshots);
+    if (Status s = json_detail::parseJsonRoot(*payload, "snapshots", root); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(snapshots));
     }
-    if (root.is_object()) {
-        for (const auto& [sym, val] : root.get_object()) {
-            Snapshot snapshot;
-            if (Status s = snapshot.fromJSON(json_detail::write(val)); !s.ok()) {
-                return std::make_pair(s, snapshots);
-            }
-            snapshots[sym] = std::move(snapshot);
-        }
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for snapshots"), std::move(snapshots));
     }
-
-    return std::make_pair(Status(), snapshots);
+    Status walk = json_detail::parseObjectMapNodes(root.get_object(), "snapshot", snapshots);
+    if (!walk.ok()) {
+        return std::make_pair(std::move(walk), std::move(snapshots));
+    }
+    return std::make_pair(Status(), std::move(snapshots));
 }
-
-// ==================== Market Data - Latest Bars ====================
 
 std::pair<Status, Bar> Client::getLatestBar(const std::string& symbol) const {
     Bar bar;
-
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/bars/latest";
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), bar);
+    const std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/bars/latest";
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
+    if (!payload.has_value()) {
+        return std::make_pair(std::move(payload.error()), std::move(bar));
     }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), bar);
-    }
-
     glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing latest bar JSON"), bar);
+    if (Status s = json_detail::parseJsonRoot(*payload, "latest bar", root); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(bar));
     }
-    if (std::optional<std::string> sub = extractSubObjectJson(root, "bar"); sub.has_value()) {
-        return std::make_pair(bar.fromJSON(*sub), bar);
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Response missing 'bar' field"), std::move(bar));
     }
-
-    return std::make_pair(Status(1, "Response missing 'bar' field"), bar);
+    const glz::generic_u64::object_t& obj = root.get_object();
+    const glz::generic_u64::object_t::const_iterator it = obj.find("bar");
+    if (it == obj.end() || !it->second.is_object()) {
+        return std::make_pair(Status(1, "Response missing 'bar' field"), std::move(bar));
+    }
+    Status status = json_detail::parseNode(it->second, "bar", bar);
+    return std::make_pair(std::move(status), std::move(bar));
 }
 
 std::pair<Status, std::map<std::string, Bar>> Client::getLatestBars(const std::vector<std::string>& symbols) const {
-    std::map<std::string, Bar> bars;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url = "/v2/stocks/bars/latest?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}});
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), bars);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), bars);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing latest bars JSON"), bars);
-    }
-    if (Status s = walkObjectIntoMap(root, "bars", bars); !s.ok()) {
-        return std::make_pair(s, bars);
-    }
-
-    return std::make_pair(Status(), bars);
+    const std::string url = appendQuery("/v2/stocks/bars/latest", {{"symbols", joinCSV(symbols)}});
+    return pool_->fetchObjectMap<Bar>(HostKind::Data, url, "bars", "latest bars", "bar");
 }
 
-// ==================== Market Data - Historical Trades/Quotes ====================
+// ==================== Market Data - Historical Trades/Quotes & Auctions ====================
 
 std::pair<Status, std::pair<std::vector<Trade>, std::string>> Client::getTrades(const std::string& symbol,
                                                                                 const std::string& start,
                                                                                 const std::string& end,
                                                                                 unsigned int limit,
                                                                                 const std::string& page_token) const {
-    std::vector<Trade> trades;
-    std::string next_page_token;
-
-    httplib::Params params;
-    if (!start.empty()) {
-        params.insert({"start", start});
+    std::pair<std::vector<Trade>, std::string> result;
+    const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/trades",
+                                        buildTimeRangeParams(start, end, limit, page_token));
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
+    if (!payload.has_value()) {
+        return std::make_pair(std::move(payload.error()), std::move(result));
     }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/trades";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), std::make_pair(trades, next_page_token));
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), std::make_pair(trades, next_page_token));
-    }
-
     glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing trades JSON"),
-                              std::make_pair(trades, next_page_token));
+    if (Status s = json_detail::parseJsonRoot(*payload, "trades", root); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
     }
-    if (Status s = walkArrayInto(root, "trades", trades); !s.ok()) {
-        return std::make_pair(s, std::make_pair(trades, next_page_token));
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for trades"), std::move(result));
     }
-    extractStringField(root, "next_page_token", next_page_token);
-
-    return std::make_pair(Status(), std::make_pair(trades, next_page_token));
+    const glz::generic_u64::object_t& obj = root.get_object();
+    if (Status s = json_detail::parseArrayField(obj, "trades", "trade", result.first); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
+    }
+    json_detail::obj_get_string(obj, "next_page_token", result.second);
+    return std::make_pair(Status(), std::move(result));
 }
 
 std::pair<Status, std::pair<std::vector<Quote>, std::string>> Client::getQuotes(const std::string& symbol,
@@ -1585,327 +1021,85 @@ std::pair<Status, std::pair<std::vector<Quote>, std::string>> Client::getQuotes(
                                                                                 const std::string& end,
                                                                                 unsigned int limit,
                                                                                 const std::string& page_token) const {
-    std::vector<Quote> quotes;
-    std::string next_page_token;
-
-    httplib::Params params;
-    if (!start.empty()) {
-        params.insert({"start", start});
+    std::pair<std::vector<Quote>, std::string> result;
+    const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/quotes",
+                                        buildTimeRangeParams(start, end, limit, page_token));
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
+    if (!payload.has_value()) {
+        return std::make_pair(std::move(payload.error()), std::move(result));
     }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/quotes";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), std::make_pair(quotes, next_page_token));
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), std::make_pair(quotes, next_page_token));
-    }
-
     glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing quotes JSON"),
-                              std::make_pair(quotes, next_page_token));
+    if (Status s = json_detail::parseJsonRoot(*payload, "quotes", root); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
     }
-    if (Status s = walkArrayInto(root, "quotes", quotes); !s.ok()) {
-        return std::make_pair(s, std::make_pair(quotes, next_page_token));
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for quotes"), std::move(result));
     }
-    extractStringField(root, "next_page_token", next_page_token);
-
-    return std::make_pair(Status(), std::make_pair(quotes, next_page_token));
+    const glz::generic_u64::object_t& obj = root.get_object();
+    if (Status s = json_detail::parseArrayField(obj, "quotes", "quote", result.first); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
+    }
+    json_detail::obj_get_string(obj, "next_page_token", result.second);
+    return std::make_pair(Status(), std::move(result));
 }
-
-// ==================== Market Data - Multi-Symbol Historical ====================
 
 std::pair<Status, MultiTrades> Client::getMultiTrades(const std::vector<std::string>& symbols, const std::string& start,
                                                       const std::string& end, unsigned int limit,
                                                       const std::string& page_token) const {
-    MultiTrades multi_trades;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/trades?" + query_string;
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), multi_trades);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), multi_trades);
-    }
-
-    return std::make_pair(multi_trades.fromJSON(resp->body), multi_trades);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    return pool_->fetchModel<MultiTrades>(HostKind::Data, HttpMethod::Get, appendQuery("/v2/stocks/trades", params));
 }
 
 std::pair<Status, MultiQuotes> Client::getMultiQuotes(const std::vector<std::string>& symbols, const std::string& start,
                                                       const std::string& end, unsigned int limit,
                                                       const std::string& page_token) const {
-    MultiQuotes multi_quotes;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/quotes?" + query_string;
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), multi_quotes);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), multi_quotes);
-    }
-
-    return std::make_pair(multi_quotes.fromJSON(resp->body), multi_quotes);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    return pool_->fetchModel<MultiQuotes>(HostKind::Data, HttpMethod::Get, appendQuery("/v2/stocks/quotes", params));
 }
-
-// ==================== Market Data - Auctions ====================
 
 std::pair<Status, Auctions> Client::getAuctions(const std::string& symbol, const std::string& start,
                                                 const std::string& end, unsigned int limit,
                                                 const std::string& page_token) const {
-    Auctions auctions;
-
-    httplib::Params params;
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/auctions";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), auctions);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), auctions);
-    }
-
-    return std::make_pair(auctions.fromJSON(resp->body), auctions);
+    const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/auctions",
+                                        buildTimeRangeParams(start, end, limit, page_token));
+    return pool_->fetchModel<Auctions>(HostKind::Data, HttpMethod::Get, url);
 }
 
 std::pair<Status, Auctions> Client::getMultiAuctions(const std::vector<std::string>& symbols, const std::string& start,
                                                      const std::string& end, unsigned int limit,
                                                      const std::string& page_token) const {
-    Auctions auctions;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v2/stocks/auctions?" + query_string;
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), auctions);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), auctions);
-    }
-
-    return std::make_pair(auctions.fromJSON(resp->body), auctions);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    return pool_->fetchModel<Auctions>(HostKind::Data, HttpMethod::Get, appendQuery("/v2/stocks/auctions", params));
 }
 
-// ==================== Market Data - Corporate Actions ====================
+// ==================== Market Data - Corporate Actions & News ====================
 
 std::pair<Status, CorporateActions> Client::getCorporateActions(const std::vector<std::string>& symbols,
                                                                 const std::vector<std::string>& types,
                                                                 const std::string& start, const std::string& end,
                                                                 unsigned int limit,
                                                                 const std::string& page_token) const {
-    CorporateActions corporate_actions;
-
-    httplib::Params params;
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
     if (!symbols.empty()) {
-        std::string symbols_string;
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            symbols_string += symbols[i];
-            if (i < symbols.size() - 1) {
-                symbols_string += ",";
-            }
-        }
-        params.insert({"symbols", symbols_string});
+        params.insert({"symbols", joinCSV(symbols)});
     }
     if (!types.empty()) {
-        std::string types_string;
-        for (size_t i = 0; i < types.size(); ++i) {
-            types_string += types[i];
-            if (i < types.size() - 1) {
-                types_string += ",";
-            }
-        }
-        params.insert({"types", types_string});
+        params.insert({"types", joinCSV(types)});
     }
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v1beta1/corporate-actions";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), corporate_actions);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), corporate_actions);
-    }
-
-    return std::make_pair(corporate_actions.fromJSON(resp->body), corporate_actions);
+    return pool_->fetchModel<CorporateActions>(HostKind::Data, HttpMethod::Get,
+                                               appendQuery("/v1beta1/corporate-actions", params));
 }
-
-// ==================== News API ====================
 
 std::pair<Status, NewsArticles> Client::getNews(const std::vector<std::string>& symbols, const std::string& start,
                                                 const std::string& end, unsigned int limit,
                                                 const std::string& page_token, bool include_content,
                                                 bool exclude_contentless) const {
-    NewsArticles news_articles;
-
-    httplib::Params params;
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
     if (!symbols.empty()) {
-        std::string symbols_string;
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            symbols_string += symbols[i];
-            if (i < symbols.size() - 1) {
-                symbols_string += ",";
-            }
-        }
-        params.insert({"symbols", symbols_string});
-    }
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
+        params.insert({"symbols", joinCSV(symbols)});
     }
     if (include_content) {
         params.insert({"include_content", "true"});
@@ -1913,434 +1107,94 @@ std::pair<Status, NewsArticles> Client::getNews(const std::vector<std::string>& 
     if (exclude_contentless) {
         params.insert({"exclude_contentless", "true"});
     }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = "/v1beta1/news";
-    if (!query_string.empty()) {
-        url += "?" + query_string;
-    }
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), news_articles);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), news_articles);
-    }
-
-    return std::make_pair(news_articles.fromJSON(resp->body), news_articles);
+    return pool_->fetchModel<NewsArticles>(HostKind::Data, HttpMethod::Get, appendQuery("/v1beta1/news", params));
 }
 
-// ==================== Crypto Market Data ====================
-
-namespace {
-std::string makeCryptoUrl(const std::string& path, CryptoFeed feed) {
-    std::string feed_str = (feed == CryptoFeed::Global) ? "global" : "us";
-    return "/v1beta3/crypto/" + feed_str + path;
-}
-
-// Walk a {"<key>": {"<symbol>": <obj>}} response, pulling the single-symbol
-// payload out into target_model.
-template <class T>
-Status extractSymbolFromObjectMap(const std::string& body, const std::string& outer_key, const std::string& symbol,
-                                  T& target_model, const std::string& not_found_msg) {
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, body); ec) {
-        return Status(1, "Received parse error when deserializing " + outer_key + " JSON");
-    }
-    if (!root.is_object()) {
-        return Status(1, not_found_msg);
-    }
-    const glz::generic_u64::object_t& root_obj = root.get_object();
-    glz::generic_u64::object_t::const_iterator outer_it = root_obj.find(outer_key);
-    if (outer_it == root_obj.end() || !outer_it->second.is_object()) {
-        return Status(1, not_found_msg);
-    }
-    const glz::generic_u64::object_t& outer = outer_it->second.get_object();
-    glz::generic_u64::object_t::const_iterator sym_it = outer.find(symbol);
-    if (sym_it == outer.end() || !sym_it->second.is_object()) {
-        return Status(1, not_found_msg);
-    }
-    return target_model.fromJSON(json_detail::write(sym_it->second));
-}
-}  // namespace
+// ==================== Crypto Market Data (v1beta3) ====================
 
 std::pair<Status, CryptoTrade> Client::getLatestCryptoTrade(const std::string& symbol, CryptoFeed feed) const {
-    CryptoTrade trade;
-
-    std::string url = makeCryptoUrl("/latest/trades?symbols=" + encodeComponent(symbol), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), trade);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), trade);
-    }
-
-    Status s = extractSymbolFromObjectMap(resp->body, "trades", symbol, trade, "Trade not found for symbol");
-    return std::make_pair(s, trade);
+    return pool_->fetchCryptoSingle<CryptoTrade>("/latest/trades", "trades", symbol, "crypto trade",
+                                                 "Trade not found for symbol", feed);
 }
 
 std::pair<Status, std::map<std::string, CryptoTrade>> Client::getLatestCryptoTrades(
     const std::vector<std::string>& symbols, CryptoFeed feed) const {
-    std::map<std::string, CryptoTrade> trades;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url =
-        makeCryptoUrl("/latest/trades?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}}), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), trades);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), trades);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing crypto trades JSON"), trades);
-    }
-    if (Status s = walkObjectIntoMap(root, "trades", trades); !s.ok()) {
-        return std::make_pair(s, trades);
-    }
-
-    return std::make_pair(Status(), trades);
+    return pool_->fetchCryptoMulti<CryptoTrade>("/latest/trades", "trades", symbols, "crypto trades", "crypto trade",
+                                                feed);
 }
 
 std::pair<Status, CryptoQuote> Client::getLatestCryptoQuote(const std::string& symbol, CryptoFeed feed) const {
-    CryptoQuote quote;
-
-    std::string url = makeCryptoUrl("/latest/quotes?symbols=" + encodeComponent(symbol), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), quote);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), quote);
-    }
-
-    Status s = extractSymbolFromObjectMap(resp->body, "quotes", symbol, quote, "Quote not found for symbol");
-    return std::make_pair(s, quote);
+    return pool_->fetchCryptoSingle<CryptoQuote>("/latest/quotes", "quotes", symbol, "crypto quote",
+                                                 "Quote not found for symbol", feed);
 }
 
 std::pair<Status, std::map<std::string, CryptoQuote>> Client::getLatestCryptoQuotes(
     const std::vector<std::string>& symbols, CryptoFeed feed) const {
-    std::map<std::string, CryptoQuote> quotes;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url =
-        makeCryptoUrl("/latest/quotes?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}}), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), quotes);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), quotes);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing crypto quotes JSON"), quotes);
-    }
-    if (Status s = walkObjectIntoMap(root, "quotes", quotes); !s.ok()) {
-        return std::make_pair(s, quotes);
-    }
-
-    return std::make_pair(Status(), quotes);
+    return pool_->fetchCryptoMulti<CryptoQuote>("/latest/quotes", "quotes", symbols, "crypto quotes", "crypto quote",
+                                                feed);
 }
 
 std::pair<Status, CryptoBar> Client::getLatestCryptoBar(const std::string& symbol, CryptoFeed feed) const {
-    CryptoBar bar;
-
-    std::string url = makeCryptoUrl("/latest/bars?symbols=" + encodeComponent(symbol), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), bar);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), bar);
-    }
-
-    Status s = extractSymbolFromObjectMap(resp->body, "bars", symbol, bar, "Bar not found for symbol");
-    return std::make_pair(s, bar);
+    return pool_->fetchCryptoSingle<CryptoBar>("/latest/bars", "bars", symbol, "crypto bar", "Bar not found for symbol",
+                                               feed);
 }
 
 std::pair<Status, std::map<std::string, CryptoBar>> Client::getLatestCryptoBars(const std::vector<std::string>& symbols,
                                                                                 CryptoFeed feed) const {
-    std::map<std::string, CryptoBar> bars;
+    return pool_->fetchCryptoMulti<CryptoBar>("/latest/bars", "bars", symbols, "crypto bars", "crypto bar", feed);
+}
 
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
+std::pair<Status, CryptoOrderbook> Client::getLatestCryptoOrderbook(const std::string& symbol, CryptoFeed feed) const {
+    return pool_->fetchCryptoSingle<CryptoOrderbook>("/latest/orderbooks", "orderbooks", symbol, "crypto orderbook",
+                                                     "Orderbook not found for symbol", feed);
+}
 
-    std::string url =
-        makeCryptoUrl("/latest/bars?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}}), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), bars);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), bars);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing crypto bars JSON"), bars);
-    }
-    if (Status s = walkObjectIntoMap(root, "bars", bars); !s.ok()) {
-        return std::make_pair(s, bars);
-    }
-
-    return std::make_pair(Status(), bars);
+std::pair<Status, std::map<std::string, CryptoOrderbook>> Client::getLatestCryptoOrderbooks(
+    const std::vector<std::string>& symbols, CryptoFeed feed) const {
+    return pool_->fetchCryptoMulti<CryptoOrderbook>("/latest/orderbooks", "orderbooks", symbols, "crypto orderbooks",
+                                                    "crypto orderbook", feed);
 }
 
 std::pair<Status, CryptoSnapshot> Client::getCryptoSnapshot(const std::string& symbol, CryptoFeed feed) const {
-    CryptoSnapshot snapshot;
-
-    std::string url = makeCryptoUrl("/snapshots?symbols=" + encodeComponent(symbol), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), snapshot);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), snapshot);
-    }
-
-    Status s = extractSymbolFromObjectMap(resp->body, "snapshots", symbol, snapshot, "Snapshot not found for symbol");
-    return std::make_pair(s, snapshot);
+    return pool_->fetchCryptoSingle<CryptoSnapshot>("/snapshots", "snapshots", symbol, "crypto snapshot",
+                                                    "Snapshot not found for symbol", feed);
 }
 
 std::pair<Status, std::map<std::string, CryptoSnapshot>> Client::getCryptoSnapshots(
     const std::vector<std::string>& symbols, CryptoFeed feed) const {
-    std::map<std::string, CryptoSnapshot> snapshots;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    std::string url =
-        makeCryptoUrl("/snapshots?" + httplib::detail::params_to_query_str({{"symbols", symbols_string}}), feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), snapshots);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), snapshots);
-    }
-
-    glz::generic_u64 root{};
-    if (glz::error_ctx ec = glz::read<json_detail::kReadOptions>(root, resp->body); ec) {
-        return std::make_pair(Status(1, "Received parse error when deserializing crypto snapshots JSON"), snapshots);
-    }
-    if (Status s = walkObjectIntoMap(root, "snapshots", snapshots); !s.ok()) {
-        return std::make_pair(s, snapshots);
-    }
-
-    return std::make_pair(Status(), snapshots);
+    return pool_->fetchCryptoMulti<CryptoSnapshot>("/snapshots", "snapshots", symbols, "crypto snapshots",
+                                                   "crypto snapshot", feed);
 }
 
 std::pair<Status, CryptoBars> Client::getCryptoBars(const std::vector<std::string>& symbols, const std::string& start,
                                                     const std::string& end, const std::string& timeframe,
                                                     unsigned int limit, const std::string& page_token,
                                                     CryptoFeed feed) const {
-    CryptoBars crypto_bars;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}, {"timeframe", timeframe}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = makeCryptoUrl("/bars?" + query_string, feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), crypto_bars);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), crypto_bars);
-    }
-
-    return std::make_pair(crypto_bars.fromJSON(resp->body), crypto_bars);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    params.insert({"timeframe", timeframe});
+    return pool_->fetchModel<CryptoBars>(HostKind::Data, HttpMethod::Get,
+                                         makeCryptoUrl(appendQuery("/bars", params), feed));
 }
 
 std::pair<Status, CryptoTrades> Client::getCryptoTrades(const std::vector<std::string>& symbols,
                                                         const std::string& start, const std::string& end,
                                                         unsigned int limit, const std::string& page_token,
                                                         CryptoFeed feed) const {
-    CryptoTrades crypto_trades;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = makeCryptoUrl("/trades?" + query_string, feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), crypto_trades);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), crypto_trades);
-    }
-
-    return std::make_pair(crypto_trades.fromJSON(resp->body), crypto_trades);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    return pool_->fetchModel<CryptoTrades>(HostKind::Data, HttpMethod::Get,
+                                           makeCryptoUrl(appendQuery("/trades", params), feed));
 }
 
 std::pair<Status, CryptoQuotes> Client::getCryptoQuotes(const std::vector<std::string>& symbols,
                                                         const std::string& start, const std::string& end,
                                                         unsigned int limit, const std::string& page_token,
                                                         CryptoFeed feed) const {
-    CryptoQuotes crypto_quotes;
-
-    std::string symbols_string;
-    for (size_t i = 0; i < symbols.size(); ++i) {
-        symbols_string += symbols[i];
-        if (i < symbols.size() - 1) {
-            symbols_string += ",";
-        }
-    }
-
-    httplib::Params params{{"symbols", symbols_string}};
-    if (!start.empty()) {
-        params.insert({"start", start});
-    }
-    if (!end.empty()) {
-        params.insert({"end", end});
-    }
-    if (limit > 0) {
-        params.insert({"limit", std::to_string(limit)});
-    }
-    if (!page_token.empty()) {
-        params.insert({"page_token", page_token});
-    }
-
-    std::string query_string = httplib::detail::params_to_query_str(params);
-    std::string url = makeCryptoUrl("/quotes?" + query_string, feed);
-
-    ConfiguredClient client(environment_.getDataBaseURL(), environment_);
-    httplib::Result resp = client.Get(url.c_str(), makeHeaders(environment_));
-    if (!resp) {
-        std::ostringstream ss;
-        ss << "Call to " << url << " returned an empty response";
-        return std::make_pair(Status(1, ss.str()), crypto_quotes);
-    }
-
-    if (resp->status != 200) {
-        return std::make_pair(makeErrorStatus(url, resp->status, resp->body), crypto_quotes);
-    }
-
-    return std::make_pair(crypto_quotes.fromJSON(resp->body), crypto_quotes);
+    httplib::Params params = buildTimeRangeParams(start, end, limit, page_token);
+    params.insert({"symbols", joinCSV(symbols)});
+    return pool_->fetchModel<CryptoQuotes>(HostKind::Data, HttpMethod::Get,
+                                           makeCryptoUrl(appendQuery("/quotes", params), feed));
 }
 
 }  // namespace alpaca::markets

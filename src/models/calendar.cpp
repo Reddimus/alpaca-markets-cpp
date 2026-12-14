@@ -1,17 +1,22 @@
 #include <alpaca/markets/calendar.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status Date::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("calendar date");
+namespace json_detail {
 
-    PARSE_STRING(close, "close");
-    PARSE_STRING(date, "date");
-    PARSE_STRING(open, "open");
-
+Status parseObject(const glz::generic_u64::object_t& node, Date& out) {
+    PARSE_STRING(out.close, "close");
+    PARSE_STRING(out.date, "date");
+    PARSE_STRING(out.open, "open");
     return Status();
+}
+
+}  // namespace json_detail
+
+Status Date::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "calendar date", *this);
 }
 
 }  // namespace alpaca::markets

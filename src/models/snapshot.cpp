@@ -1,60 +1,39 @@
 #include <alpaca/markets/snapshot.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-namespace {
+namespace json_detail {
 
-// Helper to dispatch a nested-object sub-key to a target model's fromJSON.
-Status parseNested(const glz::generic_u64::object_t& obj, const char* key, auto& target_model) {
-    glz::generic_u64::object_t::const_iterator it = obj.find(key);
-    if (it == obj.end() || !it->second.is_object()) {
-        return Status();  // optional - absence is fine
+Status parseObject(const glz::generic_u64::object_t& node, Snapshot& out) {
+    if (Status s = parseNestedObject(node, "latestTrade", "trade", out.latest_trade); !s.ok()) {
+        return s;
     }
-    return target_model.fromJSON(json_detail::write(it->second));
+    if (Status s = parseNestedObject(node, "latestQuote", "quote", out.latest_quote); !s.ok()) {
+        return s;
+    }
+    if (Status s = parseNestedObject(node, "minuteBar", "bar", out.minute_bar); !s.ok()) {
+        return s;
+    }
+    if (Status s = parseNestedObject(node, "dailyBar", "bar", out.daily_bar); !s.ok()) {
+        return s;
+    }
+    return parseNestedObject(node, "prevDailyBar", "bar", out.prev_daily_bar);
 }
 
-}  // namespace
+Status parseObject(const glz::generic_u64::object_t& node, Snapshots& out) {
+    return parseObjectMap(node, "snapshots", "snapshot", out.snapshots);
+}
+
+}  // namespace json_detail
 
 Status Snapshot::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("snapshot");
-
-    if (Status s = parseNested(node, "latestTrade", latest_trade); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "latestQuote", latest_quote); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "minuteBar", minute_bar); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "dailyBar", daily_bar); !s.ok()) {
-        return s;
-    }
-    if (Status s = parseNested(node, "prevDailyBar", prev_daily_bar); !s.ok()) {
-        return s;
-    }
-
-    return Status();
+    return json_detail::parseJsonString(json, "snapshot", *this);
 }
 
 Status Snapshots::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("snapshots");
-
-    // Parse snapshots - keyed by symbol
-    glz::generic_u64::object_t::const_iterator it = node.find("snapshots");
-    if (it != node.end() && it->second.is_object()) {
-        for (const auto& [symbol, value] : it->second.get_object()) {
-            Snapshot snapshot;
-            if (Status status = snapshot.fromJSON(json_detail::write(value)); !status.ok()) {
-                return status;
-            }
-            snapshots[symbol] = snapshot;
-        }
-    }
-
-    return Status();
+    return json_detail::parseJsonString(json, "snapshots", *this);
 }
 
 }  // namespace alpaca::markets

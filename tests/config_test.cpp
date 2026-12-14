@@ -121,3 +121,43 @@ TEST(RetryConfigTest, InvalidAndExtremeValuesAreBounded) {
     EXPECT_EQ(config.getDelay(1).count(), 0);
     EXPECT_FALSE(config.shouldRetry(600));
 }
+
+TEST(RetryConfigTest, RetryAfterParsingAndJitter) {
+    EXPECT_EQ(RetryConfig::parseRetryAfter("0")->count(), 0);
+    EXPECT_EQ(RetryConfig::parseRetryAfter("  12\t")->count(), 12000);
+    EXPECT_EQ(RetryConfig::parseRetryAfter("99999999999999999999999")->count(), 86400000);
+    EXPECT_FALSE(RetryConfig::parseRetryAfter("").has_value());
+    EXPECT_FALSE(RetryConfig::parseRetryAfter("-1").has_value());
+    EXPECT_FALSE(RetryConfig::parseRetryAfter("12s").has_value());
+    EXPECT_FALSE(RetryConfig::parseRetryAfter("Wed, 21 Oct 2015 07:28:00 GMT").has_value());
+
+    RetryConfig config;
+    config.initial_delay = std::chrono::milliseconds{100};
+    config.max_delay = std::chrono::milliseconds{500};
+    config.jitter_ratio = 0.2;
+
+    EXPECT_EQ(config.getDelayWithRetryAfter(0, "0", 12345ULL).count(), 0);
+    EXPECT_EQ(config.getDelayWithRetryAfter(0, "2", 12345ULL).count(), 500);
+
+    config.max_delay = std::chrono::milliseconds{1500};
+    EXPECT_EQ(config.getDelayWithRetryAfter(0, "1", 12345ULL).count(), 1000);
+
+    for (std::uint64_t seed = 1ULL; seed <= 16ULL; ++seed) {
+        const std::chrono::milliseconds jittered = config.getDelayWithRetryAfter(1, "", seed);
+        EXPECT_GE(jittered.count(), 160);
+        EXPECT_LE(jittered.count(), 240);
+    }
+
+    config.jitter_ratio = 0.0;
+    EXPECT_EQ(config.getDelayWithRetryAfter(1, "", 999ULL).count(), 200);
+}
+
+TEST(EnvironmentConfigTest, CredentialsResetAndDestructionAreMemorySafe) {
+    Environment env;
+    env.setCredentials("key-1", "secret-1-material");
+    EXPECT_EQ(env.getAPIKeyID(), "key-1");
+    EXPECT_EQ(env.getAPISecretKey(), "secret-1-material");
+    env.setCredentials("key-2", "secret-2-material");
+    EXPECT_EQ(env.getAPIKeyID(), "key-2");
+    EXPECT_EQ(env.getAPISecretKey(), "secret-2-material");
+}

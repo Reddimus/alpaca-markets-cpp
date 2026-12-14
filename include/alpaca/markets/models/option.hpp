@@ -7,103 +7,82 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief Option type (call or put)
- */
+/// Option contract right (call or put).
 enum class OptionType {
-    Call,
-    Put,
+    Call,  ///< Call option.
+    Put,   ///< Put option.
 };
 
-/**
- * @brief Option style (american or european)
- */
+/// Option exercise style.
 enum class OptionStyle {
-    American,
-    European,
+    American,  ///< Exercisable any time through expiration.
+    European,  ///< Exercisable only at expiration.
 };
 
-/**
- * @brief Option contract status
- */
+/// Option contract lifecycle status.
 enum class OptionStatus {
-    Active,
-    Inactive,
+    Active,    ///< Active contract.
+    Inactive,  ///< Expired or inactive contract.
 };
 
-/**
- * @brief Deliverable associated with an option contract
- */
+/// Underlying deliverable specification for an option contract.
 struct Deliverable {
-    std::string type;  // "cash", "equity"
-    std::string symbol;
-    std::string asset_id;
-    std::string amount;
-    std::string allocation_percentage;
-    std::string settlement_type;
-    std::string settlement_method;
-    bool delayed_settlement = false;
+    std::string type;                   ///< Deliverable type (`"cash"` or `"equity"`).
+    std::string symbol;                 ///< Underlying ticker symbol.
+    std::string asset_id;               ///< Underlying asset UUID.
+    std::string amount;                 ///< Deliverable quantity or cash amount.
+    std::string allocation_percentage;  ///< Allocation percentage string.
+    std::string settlement_type;        ///< Settlement timing (`T+1`, `T+2`, etc.).
+    std::string settlement_method;      ///< Settlement method (`BTOB`, `CADF`, etc.).
+    bool delayed_settlement = false;    ///< Whether settlement is delayed.
 };
 
-/**
- * @brief A type representing an Alpaca option contract.
- */
+/// Option contract metadata from `/v2/options/contracts`.
 class OptionContract {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this OptionContract.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string id;
-    std::string symbol;
-    std::string name;
-    OptionStatus status = OptionStatus::Active;
-    bool tradable = false;
-    std::string underlying_symbol;
-    std::string underlying_asset_id;
-    OptionType type = OptionType::Call;
-    OptionStyle style = OptionStyle::American;
-    std::string strike_price;
-    std::string size;             // multiplier, typically "100"
-    std::string expiration_date;  // YYYY-MM-DD
-    std::string open_interest;
-    std::string open_interest_date;
-    std::string close_price;
-    std::string close_price_date;
-    std::vector<Deliverable> deliverables;
+    std::string id;                              ///< Contract UUID.
+    std::string symbol;                          ///< OCC contract symbol.
+    std::string name;                            ///< Human-readable contract description.
+    OptionStatus status = OptionStatus::Active;  ///< Active or inactive status.
+    bool tradable = false;                       ///< Whether tradable on Alpaca.
+    std::string underlying_symbol;               ///< Underlying ticker symbol.
+    std::string underlying_asset_id;             ///< Underlying asset UUID.
+    OptionType type = OptionType::Call;          ///< Call or put right.
+    OptionStyle style = OptionStyle::American;   ///< American or European exercise style.
+    std::string strike_price;                    ///< Strike price decimal string.
+    std::string size;                            ///< Contract multiplier (typically `"100"`).
+    std::string expiration_date;                 ///< Expiration date (`YYYY-MM-DD`).
+    std::string open_interest;                   ///< Reported open interest string.
+    std::string open_interest_date;              ///< Date of open interest snapshot.
+    std::string close_price;                     ///< Prior close price string.
+    std::string close_price_date;                ///< Date of prior close price.
+    std::vector<Deliverable> deliverables;       ///< Contract deliverables list.
 };
 
-/**
- * @brief Response containing multiple option contracts with pagination
- */
+/// Paginated option contracts envelope.
 class OptionContracts {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this OptionContracts envelope.
     Status fromJSON(const std::string& json);
 
-public:
-    std::vector<OptionContract> option_contracts;
-    std::string next_page_token;
+    std::vector<OptionContract> option_contracts;  ///< Contracts in this page.
+    std::string next_page_token;                   ///< Continuation token for pagination.
 };
 
-// Conversion functions
+/// Convert an OptionType enum to `"call"` or `"put"`.
 std::string optionTypeToString(OptionType type);
+/// Parse `"call"` or `"put"` into an OptionType enum.
 OptionType stringToOptionType(const std::string& s);
+/// Convert an OptionStyle enum to `"american"` or `"european"`.
 std::string optionStyleToString(OptionStyle style);
+/// Parse `"american"` or `"european"` into an OptionStyle enum.
 OptionStyle stringToOptionStyle(const std::string& s);
+/// Convert an OptionStatus enum to `"active"` or `"inactive"`.
 std::string optionStatusToString(OptionStatus status);
+/// Parse `"active"` or `"inactive"` into an OptionStatus enum.
 OptionStatus stringToOptionStatus(const std::string& s);
 
 }  // namespace alpaca::markets

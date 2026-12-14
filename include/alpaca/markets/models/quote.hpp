@@ -8,55 +8,33 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing a quote.
- *
- * Updated for Market Data API v2 response format.
- */
+/// Market Data v2 NBBO stock quote record.
 class Quote {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Quote.
     Status fromJSON(const std::string& json);
 
-public:
-    double ask_price = 0.0;               // "ap"
-    double ask_size = 0.0;                // "as"
-    std::string ask_exchange;             // "ax"
-    double bid_price = 0.0;               // "bp"
-    double bid_size = 0.0;                // "bs"
-    std::string bid_exchange;             // "bx"
-    std::string timestamp;                // "t" - ISO 8601
-    std::vector<std::string> conditions;  // "c" - quote conditions
+    double ask_price = 0.0;               ///< Best ask price (`"ap"`).
+    double ask_size = 0.0;                ///< Best ask size (`"as"`).
+    std::string ask_exchange;             ///< Ask exchange code (`"ax"`).
+    double bid_price = 0.0;               ///< Best bid price (`"bp"`).
+    double bid_size = 0.0;                ///< Best bid size (`"bs"`).
+    std::string bid_exchange;             ///< Bid exchange code (`"bx"`).
+    std::string timestamp;                ///< RFC3339 quote timestamp (`"t"`).
+    std::vector<std::string> conditions;  ///< Quote condition codes (`"c"`).
 };
 
-/**
- * @brief A type representing the latest quote for a certain symbol.
- *
- * Updated for Market Data API v2 response format.
- */
+/// Single-symbol latest quote envelope from `/v2/stocks/{symbol}/quotes/latest`.
 class LatestQuote {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this LatestQuote.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string symbol;
-    Quote quote;
+    std::string symbol;  ///< Ticker symbol.
+    Quote quote;         ///< Nested latest quote.
 };
 
-// Legacy alias for backward compatibility
+/// Legacy alias for LatestQuote.
 using LastQuote = LatestQuote;
 
 }  // namespace alpaca::markets

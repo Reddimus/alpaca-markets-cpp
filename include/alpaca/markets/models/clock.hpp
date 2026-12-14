@@ -6,25 +6,16 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing the market clock.
- */
+/// Current US equity market open/closed clock from `/v2/clock`.
 class Clock {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Clock.
     Status fromJSON(const std::string& json);
 
-public:
-    bool is_open = false;
-    std::string next_close;
-    std::string next_open;
-    std::string timestamp;
+    bool is_open = false;    ///< Whether the market is currently open.
+    std::string next_close;  ///< Next market close timestamp (RFC3339).
+    std::string next_open;   ///< Next market open timestamp (RFC3339).
+    std::string timestamp;   ///< Current server timestamp (RFC3339).
 };
 
 }  // namespace alpaca::markets

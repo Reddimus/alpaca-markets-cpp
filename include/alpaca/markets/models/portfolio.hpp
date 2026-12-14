@@ -8,27 +8,18 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing portfolio history.
- */
+/// Portfolio equity and profit/loss time series from `/v2/account/portfolio/history`.
 class PortfolioHistory {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this PortfolioHistory.
     Status fromJSON(const std::string& json);
 
-public:
-    double base_value = 0.0;
-    std::vector<double> equity;
-    std::vector<double> profit_loss;
-    std::vector<double> profit_loss_pct;
-    std::string timeframe;
-    std::vector<uint64_t> timestamp;
+    double base_value = 0.0;              ///< Baseline equity value for the period.
+    std::vector<double> equity;           ///< Equity values aligned with `timestamp` (NaN for JSON nulls).
+    std::vector<double> profit_loss;      ///< Dollar P&L aligned with `timestamp`.
+    std::vector<double> profit_loss_pct;  ///< Percentage P&L aligned with `timestamp`.
+    std::string timeframe;                ///< Resolution string (`1Min`, `1H`, `1D`, etc.).
+    std::vector<uint64_t> timestamp;      ///< UNIX epoch timestamps in seconds.
 };
 
 }  // namespace alpaca::markets
