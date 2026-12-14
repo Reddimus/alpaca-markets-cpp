@@ -1,5 +1,7 @@
 # Alpaca Markets C++ SDK
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Reddimus)
+
 Third-party C++23 client for selected Alpaca Trading v2 and Market Data
 endpoints. Forked from archived `marpaia/alpaca-trade-api-cpp`.
 
