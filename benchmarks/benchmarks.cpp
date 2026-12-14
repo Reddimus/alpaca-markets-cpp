@@ -4,44 +4,16 @@
 #include <glaze/glaze.hpp>
 #include <glaze/json/generic.hpp>
 
-#include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "alloc_counter.hpp"
 #include "detail/json.hpp"
-
-namespace {
-
-std::atomic<bool> g_count_allocs{false};
-std::atomic<std::size_t> g_alloc_count{0};
-std::atomic<std::size_t> g_alloc_bytes{0};
-
-}  // namespace
-
-void* operator new(std::size_t size) {
-    if (g_count_allocs.load(std::memory_order_relaxed)) {
-        g_alloc_count.fetch_add(1, std::memory_order_relaxed);
-        g_alloc_bytes.fetch_add(size, std::memory_order_relaxed);
-    }
-    void* ptr = std::malloc(size == 0 ? 1 : size);
-    if (ptr == nullptr) {
-        throw std::bad_alloc();
-    }
-    return ptr;
-}
-
-void operator delete(void* ptr) noexcept {
-    std::free(ptr);
-}
-
-void operator delete(void* ptr, std::size_t /*size*/) noexcept {
-    std::free(ptr);
-}
 
 namespace {
 
@@ -115,18 +87,17 @@ void runCountedBarsBench(benchmark::State& state, Fn&& fn) {
     std::size_t iters = 0;
 
     for (auto _ : state) {  // auto-ok: Google Benchmark loop idiom
-        g_alloc_count.store(0, std::memory_order_relaxed);
-        g_alloc_bytes.store(0, std::memory_order_relaxed);
-        g_count_allocs.store(true, std::memory_order_relaxed);
+        alpaca::bench::reset_alloc_counters();
+        alpaca::bench::set_alloc_counting(true);
         alpaca::markets::Bars bars;
         const alpaca::markets::Status s = fn(payload, bars);
-        g_count_allocs.store(false, std::memory_order_relaxed);
+        alpaca::bench::set_alloc_counting(false);
         if (!s.ok()) {
             state.SkipWithError(s.getMessage());
             break;
         }
-        total_allocs += g_alloc_count.load(std::memory_order_relaxed);
-        total_bytes += g_alloc_bytes.load(std::memory_order_relaxed);
+        total_allocs += alpaca::bench::alloc_count();
+        total_bytes += alpaca::bench::alloc_bytes();
         ++iters;
         benchmark::DoNotOptimize(bars.bars.size());
     }

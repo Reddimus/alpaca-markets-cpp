@@ -818,7 +818,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     bool connect_settled = false;
     Status connect_status;
     std::deque<std::string> tx_queue;
-    std::thread::id service_tid{};
+    std::thread::id service_tid;
 
     std::function<void(const Reply&)> trading_reply_cb;
     std::function<void(const DataMessage&)> data_message_cb;

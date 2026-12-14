@@ -4,6 +4,7 @@ project(alpaca_markets VERSION 0.3.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 if(PROJECT_IS_TOP_LEVEL)
     set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -50,23 +51,23 @@ if((ALPACA_MARKETS_ENABLE_SANITIZERS OR ALPACA_MARKETS_ENABLE_THREAD_SANITIZER) 
 endif()
 
 if(ALPACA_MARKETS_BUILD_FUZZERS)
-    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR MSVC)
         message(FATAL_ERROR "ALPACA_MARKETS_BUILD_FUZZERS requires LLVM Clang with libFuzzer")
     endif()
     if(ALPACA_MARKETS_ENABLE_THREAD_SANITIZER)
         message(FATAL_ERROR "ALPACA_MARKETS_BUILD_FUZZERS cannot be combined with ThreadSanitizer")
     endif()
     include(CheckCXXSourceCompiles)
-    set(_ALPACA_SAVED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
-    set(_ALPACA_SAVED_LINK_OPTS "${CMAKE_REQUIRED_LINK_OPTIONS}")
-    set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
-    set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=fuzzer")
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer-no-link,address,undefined")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=fuzzer,address,undefined")
+    unset(ALPACA_MARKETS_HAS_LIBFUZZER CACHE)
     check_cxx_source_compiles(
         "#include <cstddef>\n#include <cstdint>\nextern \"C\" int LLVMFuzzerTestOneInput(const std::uint8_t*, std::size_t) { return 0; }"
         ALPACA_MARKETS_HAS_LIBFUZZER
     )
-    set(CMAKE_REQUIRED_FLAGS "${_ALPACA_SAVED_FLAGS}")
-    set(CMAKE_REQUIRED_LINK_OPTIONS "${_ALPACA_SAVED_LINK_OPTS}")
+    cmake_pop_check_state()
     if(NOT ALPACA_MARKETS_HAS_LIBFUZZER)
         message(FATAL_ERROR
             "Selected Clang compiler lacks libFuzzer runtime; use LLVM Clang (for example clang++-19 or Homebrew LLVM)")
@@ -290,66 +291,68 @@ if(ALPACA_MARKETS_BUILD_CLI)
     add_subdirectory(apps)
 endif()
 
-# Installation
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
+# Installation (skip when built with sanitizers or fuzzer coverage)
+if(NOT (ALPACA_MARKETS_BUILD_FUZZERS OR ALPACA_MARKETS_ENABLE_SANITIZERS OR ALPACA_MARKETS_ENABLE_THREAD_SANITIZER))
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
 
-set(alpaca_markets_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/alpaca_markets")
+    set(alpaca_markets_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/alpaca_markets")
 
-configure_package_config_file(
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alpaca_markets-config.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config.cmake"
-    INSTALL_DESTINATION "${alpaca_markets_INSTALL_CMAKEDIR}"
-)
-
-write_basic_package_version_file(
-    "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config-version.cmake"
-    VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
-)
-
-install(TARGETS alpaca_markets
-    EXPORT alpaca_markets_targets
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-
-export(EXPORT alpaca_markets_targets
-    FILE "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-targets.cmake"
-    NAMESPACE alpaca::
-)
-
-install(DIRECTORY include/alpaca
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-
-install(EXPORT alpaca_markets_targets
-    FILE alpaca_markets-targets.cmake
-    NAMESPACE alpaca::
-    DESTINATION ${alpaca_markets_INSTALL_CMAKEDIR}
-)
-
-install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config-version.cmake"
-    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AlpacaWebsockets.cmake"
-    DESTINATION ${alpaca_markets_INSTALL_CMAKEDIR}
-)
-
-install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
-)
-if(DEFINED glaze_SOURCE_DIR AND EXISTS "${glaze_SOURCE_DIR}/LICENSE")
-    install(FILES "${glaze_SOURCE_DIR}/LICENSE"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
-        RENAME "glaze-LICENSE"
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alpaca_markets-config.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config.cmake"
+        INSTALL_DESTINATION "${alpaca_markets_INSTALL_CMAKEDIR}"
     )
-endif()
-if(DEFINED httplib_SOURCE_DIR AND EXISTS "${httplib_SOURCE_DIR}/LICENSE")
-    install(FILES "${httplib_SOURCE_DIR}/LICENSE"
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
-        RENAME "httplib-LICENSE"
+
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config-version.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
     )
+
+    install(TARGETS alpaca_markets
+        EXPORT alpaca_markets_targets
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+
+    export(EXPORT alpaca_markets_targets
+        FILE "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-targets.cmake"
+        NAMESPACE alpaca::
+    )
+
+    install(DIRECTORY include/alpaca
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+
+    install(EXPORT alpaca_markets_targets
+        FILE alpaca_markets-targets.cmake
+        NAMESPACE alpaca::
+        DESTINATION ${alpaca_markets_INSTALL_CMAKEDIR}
+    )
+
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/alpaca_markets-config-version.cmake"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AlpacaWebsockets.cmake"
+        DESTINATION ${alpaca_markets_INSTALL_CMAKEDIR}
+    )
+
+    install(FILES "${PROJECT_SOURCE_DIR}/LICENSE"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
+    )
+    if(DEFINED glaze_SOURCE_DIR AND EXISTS "${glaze_SOURCE_DIR}/LICENSE")
+        install(FILES "${glaze_SOURCE_DIR}/LICENSE"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
+            RENAME "glaze-LICENSE"
+        )
+    endif()
+    if(DEFINED httplib_SOURCE_DIR AND EXISTS "${httplib_SOURCE_DIR}/LICENSE")
+        install(FILES "${httplib_SOURCE_DIR}/LICENSE"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/alpaca_markets"
+            RENAME "httplib-LICENSE"
+        )
+    endif()
 endif()

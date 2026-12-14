@@ -216,7 +216,7 @@ struct OrderRequest {
     }
 
     /**
-     * @brief Build a GTC crypto notional order (for example `$1.00` of `"BTC/USD"`).
+     * @brief Build a GTC crypto notional order (for example `$10.00` of `"BTC/USD"`).
      * @param pair Crypto pair such as `"BTC/USD"`.
      * @param notional_usd Positive decimal dollar string.
      * @param order_side Buy or sell.

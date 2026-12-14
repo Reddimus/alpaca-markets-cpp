@@ -142,9 +142,9 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           make fuzz CMAKE_ARGS="-G Ninja -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON"
-          ./build-fuzz/tests/fuzz/alpaca_fuzz_rest_json tests/fuzz/corpus/rest_json/*
-          ./build-fuzz/tests/fuzz/alpaca_fuzz_ws_frame tests/fuzz/corpus/ws_frame/*
-          ./build-fuzz/tests/fuzz/alpaca_fuzz_order_request tests/fuzz/corpus/order_request/*
+          ./build-fuzz/tests/fuzz/alpaca_fuzz_rest_json -runs=0 tests/fuzz/corpus/rest_json/*
+          ./build-fuzz/tests/fuzz/alpaca_fuzz_ws_frame -runs=0 tests/fuzz/corpus/ws_frame/*
+          ./build-fuzz/tests/fuzz/alpaca_fuzz_order_request -runs=0 tests/fuzz/corpus/order_request/*
 
   build-macos:
     runs-on: macos-latest
@@ -177,22 +177,23 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install dependencies (vcpkg)
+      - name: Configure with vcpkg manifest
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install `
-            openssl:x64-windows zlib:x64-windows brotli:x64-windows libwebsockets:x64-windows
-          "VCPKG_TARGET_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "CMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $PSNativeCommandUseErrorActionPreference = $true
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet --depth 1 origin $baseline
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --quiet --detach $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          cmake -S . -B build `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON `
+            -DALPACA_MARKETS_BUILD_CLI=ON
 
       - name: Build
         shell: pwsh
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:CMAKE_TOOLCHAIN_FILE" `
-            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET" `
-            -DALPACA_MARKETS_BUILD_CLI=ON
-          cmake --build build --config Release -j
+        run: cmake --build build --config Release -j
 
       - name: Test
         shell: pwsh
