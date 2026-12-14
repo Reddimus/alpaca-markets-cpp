@@ -1,5 +1,7 @@
 #include <alpaca/markets/config.hpp>
 
+#include <openssl/crypto.h>
+
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -88,7 +90,18 @@ std::optional<std::string> resolveConfiguredEnv(const std::string& alpaca_name, 
     return readEnv(alpaca_name, configured_name);
 }
 
+void cleanseString(std::string& value) noexcept {
+    if (!value.empty()) {
+        OPENSSL_cleanse(value.data(), value.size());
+        value.clear();
+    }
+}
+
 }  // namespace
+
+Environment::~Environment() noexcept {
+    cleanseString(api_secret_key_);
+}
 
 Status Environment::parse() {
     const char* error_suffix = " environment variable not set";
@@ -106,6 +119,7 @@ Status Environment::parse() {
     if (std::optional<std::string> secret =
             resolveConfiguredEnv("ALPACA_MARKETS_SECRET_KEY", api_secret_key_env_var_, "APCA_API_SECRET_KEY");
         secret.has_value()) {
+        cleanseString(api_secret_key_);
         api_secret_key_ = std::move(*secret);
     } else {
         const std::string& missing =
@@ -203,6 +217,7 @@ std::string Environment::getBrokerHost() const {
 
 void Environment::setCredentials(std::string key_id, std::string secret_key) {
     api_key_id_ = std::move(key_id);
+    cleanseString(api_secret_key_);
     api_secret_key_ = std::move(secret_key);
     if (trading_base_url_.empty()) {
         trading_base_url_ = kTradingBaseURLPaper;

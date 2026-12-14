@@ -53,14 +53,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert self.path == "/v2/account", self.path
         if self.mode == "timeout":
             time.sleep(2)
-        status = 503 if self.mode == "retry" and self.attempts < 3 else 200
+        if self.mode == "retry" and self.attempts == 1:
+            status = 429
+            extra_headers = {"Retry-After": "0"}
+        elif self.mode == "retry" and self.attempts == 2:
+            status = 503
+            extra_headers = None
+        else:
+            status = 200
+            extra_headers = None
         if self.path.startswith("/v2/calendar"):
             body = b"[]"
         elif self.path == "/v2/clock":
             body = b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}'
         else:
             body = b'{"id":"acct-1","status":"ACTIVE"}'
-        self.reply(status, body, keep_alive=(self.mode == "keepalive"))
+        self.reply(status, body, keep_alive=(self.mode == "keepalive"), extra_headers=extra_headers)
 
     def do_POST(self):
         type(self).attempts += 1
@@ -90,11 +98,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         assert self.path == "/v2/orders/fixture", self.path
         self.reply(503)
 
-    def reply(self, status, body=b"{}", keep_alive=False):
+    def reply(self, status, body=b"{}", keep_alive=False, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "keep-alive" if keep_alive else "close")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         if not keep_alive:
             self.close_connection = True

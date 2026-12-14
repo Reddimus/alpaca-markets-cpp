@@ -54,7 +54,7 @@ enum class ReplyType {
 };
 
 /**
- * @brief Subscription sets for Alpaca Market Data v2 and Crypto v1beta3 streams.
+ * @brief Subscription sets for Alpaca Market Data v2, Crypto v1beta3, and Options v1beta1 streams.
  */
 struct DataStreamSubscription {
     /// Symbols subscribed to real-time trade prints.
@@ -69,7 +69,7 @@ struct DataStreamSubscription {
 };
 
 /**
- * @brief Message discriminator (`"T"`) for Alpaca Market Data v2 / Crypto v1beta3 frames.
+ * @brief Message discriminator (`"T"`) for Alpaca Market Data v2, Crypto v1beta3, and Options v1beta1 frames.
  */
 enum class DataMessageType {
     /// Unrecognized message type.
@@ -89,7 +89,7 @@ enum class DataMessageType {
 };
 
 /**
- * @brief Decoded event from an Alpaca Market Data v2 or Crypto v1beta3 WebSocket frame.
+ * @brief Decoded event from an Alpaca Market Data v2, Crypto v1beta3, or Options v1beta1 WebSocket frame.
  */
 struct DataMessage {
     /// Message type discriminator.
@@ -132,7 +132,7 @@ struct ParsedWebSocketUrl {
 [[nodiscard]] Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url);
 
 /**
- * @brief Serializer for Trading Updates and Market Data v2 WebSocket control frames.
+ * @brief Serializer for Trading Updates, Market Data v2, Crypto v1beta3, and Options v1beta1 control frames.
  */
 class MessageGenerator {
 public:
@@ -142,13 +142,13 @@ public:
     /// Build a Trading Updates `listen` frame for the requested streams.
     [[nodiscard]] std::string listen(const std::set<StreamType>& streams) const;
 
-    /// Build a Market Data v2 / Crypto v1beta3 `auth` frame.
+    /// Build a Market Data v2, Crypto v1beta3, or Options v1beta1 `auth` frame.
     [[nodiscard]] std::string dataAuthentication(const std::string& key_id, const std::string& secret_key) const;
 
-    /// Build a Market Data v2 / Crypto v1beta3 `subscribe` frame.
+    /// Build a Market Data v2, Crypto v1beta3, or Options v1beta1 `subscribe` frame.
     [[nodiscard]] std::string dataSubscribe(const DataStreamSubscription& subscription) const;
 
-    /// Build a Market Data v2 / Crypto v1beta3 `unsubscribe` frame.
+    /// Build a Market Data v2, Crypto v1beta3, or Options v1beta1 `unsubscribe` frame.
     [[nodiscard]] std::string dataUnsubscribe(const DataStreamSubscription& subscription) const;
 };
 
@@ -178,7 +178,7 @@ public:
 std::pair<Status, Reply> parseReply(const std::string& text);
 
 /**
- * @brief Parse a Market Data v2 / Crypto v1beta3 JSON array frame into typed DataMessage records.
+ * @brief Parse a Market Data v2, Crypto v1beta3, or Options v1beta1 JSON array frame into DataMessage records.
  * @param payload Raw WebSocket frame text.
  * @return Vector of decoded DataMessage entries or a parse error Status.
  */
@@ -190,7 +190,7 @@ std::pair<Status, Reply> parseReply(const std::string& text);
 enum class StreamMode {
     /// Alpaca Trading Updates stream (`authenticate` + `listen`).
     TradingUpdates,
-    /// Alpaca Market Data v2 or Crypto v1beta3 stream (`auth` + `subscribe`).
+    /// Alpaca Market Data v2, Crypto v1beta3, or Options v1beta1 stream (`auth` + `subscribe`).
     MarketData,
 };
 
@@ -261,7 +261,7 @@ public:
 
     /// Register a callback invoked for parsed Trading Updates replies.
     void onTradingReply(std::function<void(const Reply&)> callback);
-    /// Register a callback invoked for parsed Market Data v2 / Crypto v1beta3 events.
+    /// Register a callback invoked for parsed Market Data v2, Crypto v1beta3, or Options v1beta1 events.
     void onDataMessage(std::function<void(const DataMessage&)> callback);
     /// Register a callback invoked for every raw incoming WebSocket frame payload.
     void onRawMessage(std::function<void(std::string_view)> callback);
@@ -291,10 +291,10 @@ public:
     /// Queue a raw JSON text frame to send asynchronously on the active connection.
     Status sendText(const std::string& payload);
 
-    /// Send a Market Data v2 / Crypto v1beta3 `subscribe` frame.
+    /// Send a Market Data v2, Crypto v1beta3, or Options v1beta1 `subscribe` frame.
     Status subscribe(const DataStreamSubscription& subscription);
 
-    /// Send a Market Data v2 / Crypto v1beta3 `unsubscribe` frame.
+    /// Send a Market Data v2, Crypto v1beta3, or Options v1beta1 `unsubscribe` frame.
     Status unsubscribe(const DataStreamSubscription& subscription);
 
 private:

@@ -3,9 +3,13 @@
 #include <alpaca/markets/models/status.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace alpaca::markets {
@@ -46,6 +50,14 @@ inline const std::string kMarketDataStreamURLSIP =  // NOLINT(bugprone-throwing-
 inline const std::string kCryptoDataStreamURLUS =  // NOLINT(bugprone-throwing-static-initialization)
     "wss://stream.data.alpaca.markets/v1beta3/crypto/us";
 
+/// WebSocket URL for the Alpaca Options Market Data v1beta1 indicative feed.
+inline const std::string kOptionDataStreamURLIndicative =  // NOLINT(bugprone-throwing-static-initialization)
+    "wss://stream.data.alpaca.markets/v1beta1/indicative";
+
+/// WebSocket URL for the Alpaca Options Market Data v1beta1 OPRA feed.
+inline const std::string kOptionDataStreamURLOPRA =  // NOLINT(bugprone-throwing-static-initialization)
+    "wss://stream.data.alpaca.markets/v1beta1/opra";
+
 /**
  * @brief Retry policy with bounded exponential backoff for idempotent GET requests.
  */
@@ -62,9 +74,48 @@ struct RetryConfig {
     /// Exponential multiplier applied per attempt (for example 2.0 doubles each delay).
     double backoff_multiplier = 2.0;
 
+    /// Symmetric random jitter fraction applied to computed backoff delays, clamped to `[0.0, 0.5]`.
+    double jitter_ratio = 0.2;
+
     /// Return true for HTTP 429 and 5xx status codes; writes are never retried.
     [[nodiscard]] bool shouldRetry(int status_code) const {
         return status_code == 429 || (status_code >= 500 && status_code < 600);
+    }
+
+    /**
+     * @brief Parse a non-negative HTTP `Retry-After` integer seconds header value.
+     * @param header_value Raw `Retry-After` header string (leading/trailing ASCII space or tab trimmed).
+     * @return Clamped duration in milliseconds (at most 24 h), or `std::nullopt` when invalid or negative.
+     */
+    [[nodiscard]] static std::optional<std::chrono::milliseconds> parseRetryAfter(std::string_view header_value) {
+        using Milliseconds = std::chrono::milliseconds;
+        while (!header_value.empty() && (header_value.front() == ' ' || header_value.front() == '\t')) {
+            header_value.remove_prefix(1);
+        }
+        while (!header_value.empty() && (header_value.back() == ' ' || header_value.back() == '\t')) {
+            header_value.remove_suffix(1);
+        }
+        if (header_value.empty()) {
+            return std::nullopt;
+        }
+        for (const char ch : header_value) {
+            if (ch < '0' || ch > '9') {
+                return std::nullopt;
+            }
+        }
+        std::uint64_t seconds = 0;
+        const std::from_chars_result parsed =
+            std::from_chars(header_value.data(), header_value.data() + header_value.size(), seconds);
+        if (parsed.ptr != header_value.data() + header_value.size()) {
+            return std::nullopt;
+        }
+        if (parsed.ec == std::errc::result_out_of_range || seconds > 86400U) {
+            return Milliseconds{86400000};
+        }
+        if (parsed.ec != std::errc{}) {
+            return std::nullopt;
+        }
+        return Milliseconds{static_cast<Milliseconds::rep>(seconds) * 1000};
     }
 
     /**
@@ -86,6 +137,41 @@ struct RetryConfig {
             return cap;
         }
         return Milliseconds{static_cast<Milliseconds::rep>(value)};
+    }
+
+    /**
+     * @brief Compute a retry delay honoring a `Retry-After` header and bounded symmetric jitter.
+     * @param attempt Zero-based retry attempt index.
+     * @param retry_after Optional `Retry-After` response header value (decimal delta-seconds).
+     * @param jitter_seed Non-zero deterministic seed for backoff jitter (`0` disables jitter).
+     * @return Clamped retry delay in milliseconds (`[0, cap]`).
+     */
+    [[nodiscard]] std::chrono::milliseconds getDelayWithRetryAfter(int attempt, std::string_view retry_after,
+                                                                   std::uint64_t jitter_seed = 0) const {
+        using Milliseconds = std::chrono::milliseconds;
+        const Milliseconds cap = std::clamp(max_delay, Milliseconds::zero(), Milliseconds{86400000});
+        if (const std::optional<Milliseconds> server_delay = parseRetryAfter(retry_after); server_delay.has_value()) {
+            return std::min(*server_delay, cap);
+        }
+        const Milliseconds base = getDelay(attempt);
+        const double clamped_ratio = std::isfinite(jitter_ratio) ? std::clamp(jitter_ratio, 0.0, 0.5) : 0.0;
+        if (jitter_seed == 0U || base.count() == 0 || clamped_ratio <= 0.0) {
+            return base;
+        }
+        std::uint64_t mixed = jitter_seed + 0x9E3779B97F4A7C15ULL;
+        mixed = (mixed ^ (mixed >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+        mixed = (mixed ^ (mixed >> 27U)) * 0x94D049BB133111EBULL;
+        mixed ^= mixed >> 31U;
+        const double unit = static_cast<double>(mixed >> 11U) * (1.0 / 9007199254740992.0);
+        const double scale = 1.0 + ((unit * 2.0) - 1.0) * clamped_ratio;
+        const double jittered = static_cast<double>(base.count()) * scale;
+        if (!std::isfinite(jittered) || jittered <= 0.0) {
+            return Milliseconds::zero();
+        }
+        if (jittered >= static_cast<double>(cap.count())) {
+            return cap;
+        }
+        return Milliseconds{static_cast<Milliseconds::rep>(std::llround(jittered))};
     }
 
     /// Build a retry policy that performs zero retries.
@@ -134,6 +220,18 @@ class Environment {
 public:
     /// Default constructor using standard `ALPACA_MARKETS_*` / `APCA_*` variable names.
     Environment() = default;
+
+    /// Cleanse stored secret key material before destruction.
+    ~Environment() noexcept;
+
+    /// Default copy constructor.
+    Environment(const Environment&) = default;
+    /// Default copy assignment operator.
+    Environment& operator=(const Environment&) = default;
+    /// Default move constructor.
+    Environment(Environment&&) noexcept = default;
+    /// Default move assignment operator.
+    Environment& operator=(Environment&&) noexcept = default;
 
     /**
      * @brief Construct an Environment reading credentials and URLs from custom variable names.

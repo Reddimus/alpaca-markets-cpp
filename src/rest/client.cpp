@@ -3,9 +3,11 @@
 #include <glaze/glaze.hpp>
 #include <glaze/json/generic.hpp>
 #include <httplib.h>
+#include <openssl/crypto.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -63,7 +65,14 @@ public:
             if (!result || !retry_.shouldRetry(result->status) || attempt >= retries) {
                 return result;
             }
-            std::this_thread::sleep_for(retry_.getDelay(attempt));
+            const std::string retry_after = result->get_header_value("Retry-After");
+            std::uint64_t seed =
+                static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                (static_cast<std::uint64_t>(attempt) + 1ULL);
+            if (seed == 0ULL) {
+                seed = 1ULL;
+            }
+            std::this_thread::sleep_for(retry_.getDelayWithRetryAfter(attempt, retry_after, seed));
         }
     }
 
@@ -234,6 +243,20 @@ struct Client::TransportPool {
         broker.base_url = env.getBrokerBaseURL();
         broker.idle.reserve(kMaxIdleClientsPerHost);
     }
+
+    ~TransportPool() noexcept {
+        for (httplib::Headers::value_type& entry : headers) {
+            if (entry.first == "APCA-API-SECRET-KEY" && !entry.second.empty()) {
+                OPENSSL_cleanse(entry.second.data(), entry.second.size());
+                entry.second.clear();
+            }
+        }
+    }
+
+    TransportPool(const TransportPool&) = delete;
+    TransportPool& operator=(const TransportPool&) = delete;
+    TransportPool(TransportPool&&) = delete;
+    TransportPool& operator=(TransportPool&&) = delete;
 
     HostPool& poolFor(HostKind host) {
         switch (host) {

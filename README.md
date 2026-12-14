@@ -179,18 +179,24 @@ export ALPACA_MARKETS_BROKER_URL="https://broker-api.sandbox.alpaca.markets"
 
 Legacy `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `APCA_API_BASE_URL`, and `APCA_API_DATA_URL` remain supported (`ALPACA_MARKETS_*` takes precedence).
 
-- **Connection pooling:** `Client` maintains thread-safe idle keep-alive pools per host (Trading, Data, Broker/Sandbox) with lock-free network I/O, TLS verification enabled, redirects disabled, and a 64 MiB response cap.
-- **Timeouts & retries:** Default timeouts are 10 s connect / 30 s read / 30 s write (capped at 1 day). `RetryConfig` retries only `GET` HTTP 429 and 5xx responses (clamped to `0..100` retries with exponential backoff); writes (`POST`, `PUT`, `PATCH`, `DELETE`) always execute once.
+- **Connection pooling & secret hygiene:** `Client` maintains thread-safe idle keep-alive pools per host (Trading, Data, Broker/Sandbox) with lock-free network I/O, TLS verification enabled, redirects disabled, a 64 MiB response cap, and `OPENSSL_cleanse` zeroization of stored API secret material on `Environment` and transport teardown/replacement.
+- **Timeouts & retries:** Default timeouts are 10 s connect / 30 s read / 30 s write (capped at 1 day). `RetryConfig` retries only `GET` HTTP 429 and 5xx responses (clamped to `0..100` retries with `Retry-After` seconds honoring and bounded symmetric exponential backoff jitter); writes (`POST`, `PUT`, `PATCH`, `DELETE`) always execute once.
 - **Data fidelity:** 64-bit integer IDs preserve full precision; trade/quote sizes and bar volumes use `double` for fractional equities and crypto; invalid numeric fields and trailing JSON are rejected; reused models reset cleanly.
-- **WebSocket safety:** `stream::Client` and `stream::Handler` run libwebsockets on a dedicated service thread, enforce `max_frame_bytes` (default 4 MiB), restrict OpenSSL trust to default system/OpenSSL verify paths, and support safe `stop()` from callbacks.
+- **WebSocket safety:** `stream::Client` and `stream::Handler` run libwebsockets on a dedicated service thread, enforce `max_frame_bytes` (default 4 MiB), restrict OpenSSL trust to default system/OpenSSL verify paths, fail closed on unauthenticated streams, and support safe `stop()` from callbacks.
 
 ## API coverage summary
 
 | Domain | Endpoints / Capabilities |
 | :--- | :--- |
-| **Trading v2** | Account, configurations, activities, orders (`OrderRequest` whole/fractional/`$1.00` notional/crypto/bracket/OTO/OCO, replace, cancel), positions (full/partial close, option exercise), assets, clock, calendar, watchlists, portfolio history, announcements, option contracts |
+| **Trading v2** | Account, configurations, activities, orders (`OrderRequest` whole/fractional/`$1.00` notional/crypto/bracket/OTO/OCO/options `position_intent`, replace, cancel), positions (full/partial close, option exercise), assets, clock, calendar, watchlists, portfolio history, announcements, option contracts |
 | **Market Data v2** | Stock bars, latest/historical single & multi-symbol trades/quotes/bars, snapshots, auctions, news (`v1beta1`), corporate actions (`v1beta1`) |
 | **Crypto v1beta3** | Latest & historical trades, quotes, bars, snapshots, and L2 orderbooks (`US` & `Global` feeds) |
-| **WebSockets** | Trading Updates (`authenticate` + `listen` for `trade_updates`/`account_updates`) and Market Data v2 / Crypto v1beta3 (`auth` + `subscribe`/`unsubscribe` for `trades`/`quotes`/`bars`) |
+| **WebSockets** | Trading Updates (`authenticate` + `listen` for `trade_updates`/`account_updates`) and Market Data v2 / Crypto v1beta3 / Options v1beta1 (`kOptionDataStreamURLIndicative`, `kOptionDataStreamURLOPRA`) (`auth` + `subscribe`/`unsubscribe` for `trades`/`quotes`/`bars`) |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md), and [SECURITY.md](SECURITY.md) for deeper guides.
+### Scope and non-goals
+
+- **Execution model:** Synchronous `Expected<T>` (`client.v2()`) and `std::pair<Status, T>` REST calls paired with dedicated-thread callback WebSockets (`stream::Client`); C++20/23 coroutine event loops are outside scope.
+- **Safety defaults:** Unset trading endpoints default to paper trading (`kTradingBaseURLPaper`), and `alpaca-cli` is strictly read-only.
+- **Broker/Sandbox scope:** `Environment::getBrokerBaseURL()` / `kBrokerBaseURLSandbox` provide sandbox host routing alongside Trading v2, Market Data v2, and Crypto v1beta3; Broker account-provisioning and omnibus sub-account onboarding APIs are outside scope.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md), and [SECURITY.md](SECURITY.md) for deeper guides.

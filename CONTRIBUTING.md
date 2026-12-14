@@ -22,9 +22,10 @@ make sanitize     # Debug ASan + UBSan (-fno-sanitize-recover=all)
 make tsan         # Debug ThreadSanitizer
 make tidy CMAKE_ARGS="-DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-stdlib=libc++"
 make fuzz CMAKE_ARGS="-DCMAKE_CXX_COMPILER=clang++-19"
-./build-fuzz/tests/fuzz/alpaca_fuzz_rest_json tests/fuzz/corpus/rest_json -runs=3000
-./build-fuzz/tests/fuzz/alpaca_fuzz_ws_frame tests/fuzz/corpus/ws_frame -runs=3000
-./build-fuzz/tests/fuzz/alpaca_fuzz_order_request tests/fuzz/corpus/order_request -runs=3000
+mkdir -p build-fuzz/corpus/rest_json build-fuzz/corpus/ws_frame build-fuzz/corpus/order_request
+./build-fuzz/tests/fuzz/alpaca_fuzz_rest_json build-fuzz/corpus/rest_json tests/fuzz/corpus/rest_json -runs=3000
+./build-fuzz/tests/fuzz/alpaca_fuzz_ws_frame build-fuzz/corpus/ws_frame tests/fuzz/corpus/ws_frame -runs=3000
+./build-fuzz/tests/fuzz/alpaca_fuzz_order_request build-fuzz/corpus/order_request tests/fuzz/corpus/order_request -runs=3000
 npx --yes markdownlint-cli2 "**/*.md"
 ```
 
@@ -40,4 +41,4 @@ npx --yes markdownlint-cli2 "**/*.md"
 
 - Use the repository's `.github/ISSUE_TEMPLATE/` issue templates and `.github/pull_request_template.md` pull request template.
 - Keep PRs focused, update [CHANGELOG.md](CHANGELOG.md) for user-visible changes, and ensure all CI jobs (Linux x86_64/arm64, macOS, Windows, ASan+UBSan, TSan, clang-tidy, fuzz corpus replay, consumers, docs, and markdown-lint) pass before merging.
-- Report security issues privately via [SECURITY.md](SECURITY.md). Contributions are licensed under the [MIT License](LICENSE).
+- Report security issues privately via [SECURITY.md](SECURITY.md). Participation is governed by the [Code of Conduct](CODE_OF_CONDUCT.md), and contributions are licensed under the [MIT License](LICENSE).
