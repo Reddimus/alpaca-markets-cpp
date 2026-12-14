@@ -46,6 +46,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode()
             self.reply(200, body, keep_alive=True)
             return
+        elif self.mode == "non_object_json":
+            self.reply(200, b"[]", keep_alive=True)
+            return
         else:
             assert self.path == "/v2/account", self.path
         if self.mode == "timeout":
@@ -61,6 +64,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         type(self).attempts += 1
+        if self.mode == "non_object_json":
+            assert self.path == "/v2/positions/AAPL/exercise", self.path
+            self.reply(204, b"", keep_alive=True)
+            return
         assert self.path == "/v2/orders", self.path
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
@@ -122,7 +129,7 @@ environment.update(
     ALPACA_MARKETS_STREAM_URL="ws://127.0.0.1/unused",
 )
 try:
-    for mode, expected in [("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6), ("order_and_v2", 3)]:
+    for mode, expected in [("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6), ("order_and_v2", 3), ("non_object_json", 5)]:
         Handler.mode, Handler.attempts, Handler.posted_bodies = mode, 0, []
         server.accepted_connections = 0
         subprocess.run([sys.argv[1], mode], env=environment, check=True, timeout=8)

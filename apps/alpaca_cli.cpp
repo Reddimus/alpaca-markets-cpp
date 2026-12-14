@@ -84,12 +84,61 @@ void printStatusHuman(std::string_view mode_label, const alpaca::markets::Clock&
     }
 }
 
+std::string jsonEscape(std::string_view input) {
+    constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(input.size() + 4);
+    for (const unsigned char ch : input) {
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (ch < 0x20U) {
+                    out += "\\u00";
+                    out.push_back(kHex[(ch >> 4U) & 0x0FU]);
+                    out.push_back(kHex[ch & 0x0FU]);
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 void printStatusJson(std::string_view mode_label, const alpaca::markets::Clock& clock,
                      const alpaca::markets::Account& account) {
-    std::cout << R"({"mode":")" << mode_label << R"(","sdk_version":")" << alpaca::markets::version()
-              << R"(","market_open":)" << (clock.is_open ? "true" : "false") << R"(,"account_number":")"
-              << account.account_number << R"(","status":")" << account.status << R"(","equity":")" << account.equity
-              << R"(","cash":")" << account.cash << R"(","buying_power":")" << account.buying_power << "\"}\n";
+    std::cout << R"({"mode":")" << jsonEscape(mode_label) << R"(","sdk_version":")"
+              << jsonEscape(alpaca::markets::version()) << R"(","market_open":)" << (clock.is_open ? "true" : "false")
+              << R"(,"account_number":")" << jsonEscape(account.account_number) << R"(","status":")"
+              << jsonEscape(account.status) << R"(","equity":")" << jsonEscape(account.equity) << R"(","cash":")"
+              << jsonEscape(account.cash) << R"(","buying_power":")" << jsonEscape(account.buying_power) << "\"}\n";
+}
+
+void printQuoteJson(const alpaca::markets::LatestQuote& quote) {
+    std::cout << std::fixed << std::setprecision(4) << R"({"symbol":")" << jsonEscape(quote.symbol)
+              << R"(","bid_price":)" << quote.quote.bid_price << R"(,"bid_size":)" << quote.quote.bid_size
+              << R"(,"ask_price":)" << quote.quote.ask_price << R"(,"ask_size":)" << quote.quote.ask_size
+              << R"(,"timestamp":")" << jsonEscape(quote.quote.timestamp) << "\"}\n";
 }
 
 int runSample(bool json_mode, const std::string& quote_symbol) {
@@ -117,7 +166,11 @@ int runSample(bool json_mode, const std::string& quote_symbol) {
         (frame.has_value() && !frame->empty()) ? &(*frame)[0] : nullptr;
 
     if (json_mode) {
-        printStatusJson("offline-sample", clock, account);
+        if (!quote_symbol.empty()) {
+            printQuoteJson(quote);
+        } else {
+            printStatusJson("offline-sample", clock, account);
+        }
         return 0;
     }
     printStatusHuman("OFFLINE SAMPLE / PAPER", clock, account, &quote, sample_trade);
@@ -168,10 +221,7 @@ int runLiveQuote(const std::string& symbol, bool json_mode) {
         return 1;
     }
     if (json_mode) {
-        std::cout << std::fixed << std::setprecision(4) << R"({"symbol":")" << quote->symbol << R"(","bid_price":)"
-                  << quote->quote.bid_price << R"(,"bid_size":)" << quote->quote.bid_size << R"(,"ask_price":)"
-                  << quote->quote.ask_price << R"(,"ask_size":)" << quote->quote.ask_size << R"(,"timestamp":")"
-                  << quote->quote.timestamp << "\"}\n";
+        printQuoteJson(*quote);
         return 0;
     }
     std::cout << std::fixed << std::setprecision(2) << quote->symbol << "  Bid $" << quote->quote.bid_price << " x "

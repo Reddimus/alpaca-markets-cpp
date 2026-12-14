@@ -126,12 +126,12 @@ alpaca_find_websockets(TRUE)
 if(NOT WIN32)
     find_package(PkgConfig)
     if(PkgConfig_FOUND)
-        pkg_check_modules(BROTLI IMPORTED_TARGET libbrotlidec libbrotlienc)
+        pkg_check_modules(BROTLI IMPORTED_TARGET GLOBAL libbrotlidec libbrotlienc)
     endif()
 else()
     find_package(unofficial-brotli CONFIG QUIET)
     if(unofficial-brotli_FOUND)
-        add_library(PkgConfig::BROTLI INTERFACE IMPORTED)
+        add_library(PkgConfig::BROTLI INTERFACE IMPORTED GLOBAL)
         target_link_libraries(PkgConfig::BROTLI INTERFACE
             unofficial::brotli::brotlidec
             unofficial::brotli::brotlienc
@@ -286,6 +286,8 @@ if(ALPACA_MARKETS_BUILD_EXAMPLES)
     add_subdirectory(examples)
 endif()
 
+include(GNUInstallDirs)
+
 # CLI binary (opt-in)
 if(ALPACA_MARKETS_BUILD_CLI)
     add_subdirectory(apps)
@@ -293,7 +295,6 @@ endif()
 
 # Installation (skip when built with sanitizers or fuzzer coverage)
 if(NOT (ALPACA_MARKETS_BUILD_FUZZERS OR ALPACA_MARKETS_ENABLE_SANITIZERS OR ALPACA_MARKETS_ENABLE_THREAD_SANITIZER))
-    include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
 
     set(alpaca_markets_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/alpaca_markets")

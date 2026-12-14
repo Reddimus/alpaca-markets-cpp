@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 
+#include "../detail/decimal_validate.hpp"
 #include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
@@ -163,29 +164,7 @@ std::string positionIntentToString(PositionIntent intent) {
 }
 
 bool isValidPositiveDecimal(std::string_view text) noexcept {
-    if (text.empty() || text.size() > 64) {
-        return false;
-    }
-    bool seen_dot = false;
-    bool seen_digit = false;
-    bool seen_nonzero = false;
-    for (const char ch : text) {
-        if (ch == '.') {
-            if (seen_dot) {
-                return false;
-            }
-            seen_dot = true;
-            continue;
-        }
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        seen_digit = true;
-        if (ch != '0') {
-            seen_nonzero = true;
-        }
-    }
-    return seen_digit && seen_nonzero;
+    return detail::isValidPositiveDecimal(text);
 }
 
 Status validateOrderRequest(const OrderRequest& request) {
@@ -225,12 +204,11 @@ Status validateOrderRequest(const OrderRequest& request) {
         (!request.take_profit.has_value() || !request.stop_loss.has_value())) {
         return {1, "Bracket orders require both take_profit and stop_loss legs"};
     }
-    if (request.take_profit.has_value() && !request.take_profit->limitPrice.empty() &&
-        !isValidPositiveDecimal(request.take_profit->limitPrice)) {
+    if (request.take_profit.has_value() && !isValidPositiveDecimal(request.take_profit->limitPrice)) {
         return {1, "Order request take_profit.limit_price must be a positive decimal string"};
     }
     if (request.stop_loss.has_value()) {
-        if (!request.stop_loss->stopPrice.empty() && !isValidPositiveDecimal(request.stop_loss->stopPrice)) {
+        if (!isValidPositiveDecimal(request.stop_loss->stopPrice)) {
             return {1, "Order request stop_loss.stop_price must be a positive decimal string"};
         }
         if (!request.stop_loss->limitPrice.empty() && !isValidPositiveDecimal(request.stop_loss->limitPrice)) {

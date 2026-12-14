@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "../detail/decimal_validate.hpp"
 #include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
@@ -25,6 +26,7 @@ namespace {
 
 constexpr const char* kJSONContentType = "application/json";
 constexpr std::size_t kMaxIdleClientsPerHost = 8;
+constexpr std::chrono::seconds kIdleClientTtl{45};
 
 enum class HostKind {
     Trading,
@@ -181,16 +183,21 @@ std::string makeWatchlistBody(const std::string& name, const std::vector<std::st
 }  // namespace
 
 struct Client::TransportPool {
+    struct IdleClient {
+        std::unique_ptr<ConfiguredClient> client;
+        std::chrono::steady_clock::time_point last_used;
+    };
+
     struct HostPool {
         std::string base_url;
         std::mutex mutex;
-        std::vector<std::unique_ptr<ConfiguredClient>> idle;
+        std::vector<IdleClient> idle;
     };
 
     class ScopedLease {
     public:
-        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client)
-            : pool_(pool), client_(std::move(client)) {}
+        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client, bool reused)
+            : pool_(pool), client_(std::move(client)), reused_(reused) {}
 
         ~ScopedLease() noexcept {
             if (client_ == nullptr) {
@@ -199,7 +206,7 @@ struct Client::TransportPool {
             try {
                 const std::lock_guard<std::mutex> lock(pool_.mutex);
                 if (pool_.idle.size() < kMaxIdleClientsPerHost) {
-                    pool_.idle.push_back(std::move(client_));
+                    pool_.idle.push_back(IdleClient{std::move(client_), std::chrono::steady_clock::now()});
                 }
             } catch (...) {
                 client_.reset();
@@ -210,11 +217,13 @@ struct Client::TransportPool {
         ScopedLease& operator=(const ScopedLease&) = delete;
 
         ConfiguredClient& get() { return *client_; }
+        bool reused() const noexcept { return reused_; }
         void discard() { client_.reset(); }
 
     private:
         HostPool& pool_;
         std::unique_ptr<ConfiguredClient> client_;
+        bool reused_ = false;
     };
 
     explicit TransportPool(const Environment& env) : environment(env), headers(makeHeaders(env)) {
@@ -241,17 +250,22 @@ struct Client::TransportPool {
     ScopedLease acquire(HostKind host) {
         HostPool& pool = poolFor(host);
         std::unique_ptr<ConfiguredClient> client;
+        bool reused = false;
+        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         {
             const std::lock_guard<std::mutex> lock(pool.mutex);
+            std::erase_if(pool.idle,
+                          [now](const IdleClient& entry) { return (now - entry.last_used) > kIdleClientTtl; });
             if (!pool.idle.empty()) {
-                client = std::move(pool.idle.back());
+                client = std::move(pool.idle.back().client);
                 pool.idle.pop_back();
+                reused = true;
             }
         }
         if (client == nullptr) {
             client = std::make_unique<ConfiguredClient>(pool.base_url, environment);
         }
-        return {pool, std::move(client)};
+        return {pool, std::move(client), reused};
     }
 
     Expected<httplib::Response> send(HostKind host, HttpMethod method, const std::string& path,
@@ -261,6 +275,17 @@ struct Client::TransportPool {
         switch (method) {
             case HttpMethod::Get:
                 resp = lease.get().getWithRetry(path, headers);
+                if (!resp && lease.reused()) {
+                    lease.discard();
+                    HostPool& pool = poolFor(host);
+                    ScopedLease fresh(pool, std::make_unique<ConfiguredClient>(pool.base_url, environment), false);
+                    resp = fresh.get().getWithRetry(path, headers);
+                    if (!resp) {
+                        fresh.discard();
+                        return std::unexpected<Status>(Status(1, "Call to " + path + " returned an empty response"));
+                    }
+                    return std::move(resp.value());
+                }
                 break;
             case HttpMethod::Post:
                 resp = lease.get().Post(path, headers, body, kJSONContentType);
@@ -335,11 +360,12 @@ struct Client::TransportPool {
         if (Status parse_status = json_detail::parseJsonRoot(*payload, label, root); !parse_status.ok()) {
             return std::make_pair(std::move(parse_status), std::move(items));
         }
-        if (root.is_object()) {
-            Status walk_status = json_detail::parseObjectMap(root.get_object(), key, item_tag, items);
-            if (!walk_status.ok()) {
-                return std::make_pair(std::move(walk_status), std::move(items));
-            }
+        if (!root.is_object()) {
+            return std::make_pair(Status(1, std::string("Expected JSON object for ") + label), std::move(items));
+        }
+        Status walk_status = json_detail::parseObjectMap(root.get_object(), key, item_tag, items);
+        if (!walk_status.ok()) {
+            return std::make_pair(std::move(walk_status), std::move(items));
         }
         return std::make_pair(Status(), std::move(items));
     }
@@ -555,6 +581,9 @@ std::pair<Status, Order> Client::submitNotionalOrder(const std::string& symbol, 
 }
 
 std::pair<Status, Order> Client::replaceOrder(const std::string& id, const ReplaceOrderRequest& request) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Order ID must be non-empty"), Order{});
+    }
     Expected<std::string> body = serializeReplaceOrderRequest(request);
     if (!body.has_value()) {
         return std::make_pair(std::move(body.error()), Order{});
@@ -579,6 +608,9 @@ std::pair<Status, std::vector<Order>> Client::cancelOrders() const {
 }
 
 std::pair<Status, Order> Client::cancelOrder(const std::string& id) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Order ID must be non-empty"), Order{});
+    }
     const std::string url = "/v2/orders/" + encodeComponent(id);
     Expected<httplib::Response> resp = pool_->send(HostKind::Trading, HttpMethod::Delete, url);
     if (!resp.has_value()) {
@@ -617,6 +649,18 @@ std::pair<Status, Position> Client::closePosition(const std::string& symbol) con
 
 std::pair<Status, Position> Client::closePosition(const std::string& symbol, const std::string& qty,
                                                   const std::string& percentage) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Position symbol must be non-empty"), Position{});
+    }
+    if (!qty.empty() && !percentage.empty()) {
+        return std::make_pair(Status(1, "closePosition cannot specify both qty and percentage"), Position{});
+    }
+    if (!qty.empty() && !detail::isValidPositiveDecimal(qty)) {
+        return std::make_pair(Status(1, "closePosition qty must be a positive decimal string"), Position{});
+    }
+    if (!percentage.empty() && !detail::isValidPercentage(percentage)) {
+        return std::make_pair(Status(1, "closePosition percentage must be a positive percentage <= 100"), Position{});
+    }
     httplib::Params params;
     if (!qty.empty()) {
         params.insert({"qty", qty});
@@ -641,8 +685,11 @@ std::pair<Status, Position> Client::closePosition(const std::string& symbol, con
 }
 
 Status Client::exerciseOptionPosition(const std::string& symbol_or_contract_id) const {
+    if (symbol_or_contract_id.empty()) {
+        return Status(1, "Option symbol or contract ID must be non-empty");
+    }
     const std::string url = "/v2/positions/" + encodeComponent(symbol_or_contract_id) + "/exercise";
-    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Post, url, "", 200);
+    Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Post, url, "", 204);
     if (!payload.has_value()) {
         return std::move(payload.error());
     }
@@ -879,11 +926,12 @@ std::pair<Status, std::map<std::string, Snapshot>> Client::getSnapshots(const st
     if (Status s = json_detail::parseJsonRoot(*payload, "snapshots", root); !s.ok()) {
         return std::make_pair(std::move(s), std::move(snapshots));
     }
-    if (root.is_object()) {
-        Status walk = json_detail::parseObjectMapNodes(root.get_object(), "snapshot", snapshots);
-        if (!walk.ok()) {
-            return std::make_pair(std::move(walk), std::move(snapshots));
-        }
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for snapshots"), std::move(snapshots));
+    }
+    Status walk = json_detail::parseObjectMapNodes(root.get_object(), "snapshot", snapshots);
+    if (!walk.ok()) {
+        return std::make_pair(std::move(walk), std::move(snapshots));
     }
     return std::make_pair(Status(), std::move(snapshots));
 }
@@ -934,13 +982,14 @@ std::pair<Status, std::pair<std::vector<Trade>, std::string>> Client::getTrades(
     if (Status s = json_detail::parseJsonRoot(*payload, "trades", root); !s.ok()) {
         return std::make_pair(std::move(s), std::move(result));
     }
-    if (root.is_object()) {
-        const glz::generic_u64::object_t& obj = root.get_object();
-        if (Status s = json_detail::parseArrayField(obj, "trades", "trade", result.first); !s.ok()) {
-            return std::make_pair(std::move(s), std::move(result));
-        }
-        json_detail::obj_get_string(obj, "next_page_token", result.second);
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for trades"), std::move(result));
     }
+    const glz::generic_u64::object_t& obj = root.get_object();
+    if (Status s = json_detail::parseArrayField(obj, "trades", "trade", result.first); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
+    }
+    json_detail::obj_get_string(obj, "next_page_token", result.second);
     return std::make_pair(Status(), std::move(result));
 }
 
@@ -960,13 +1009,14 @@ std::pair<Status, std::pair<std::vector<Quote>, std::string>> Client::getQuotes(
     if (Status s = json_detail::parseJsonRoot(*payload, "quotes", root); !s.ok()) {
         return std::make_pair(std::move(s), std::move(result));
     }
-    if (root.is_object()) {
-        const glz::generic_u64::object_t& obj = root.get_object();
-        if (Status s = json_detail::parseArrayField(obj, "quotes", "quote", result.first); !s.ok()) {
-            return std::make_pair(std::move(s), std::move(result));
-        }
-        json_detail::obj_get_string(obj, "next_page_token", result.second);
+    if (!root.is_object()) {
+        return std::make_pair(Status(1, "Expected JSON object for quotes"), std::move(result));
     }
+    const glz::generic_u64::object_t& obj = root.get_object();
+    if (Status s = json_detail::parseArrayField(obj, "quotes", "quote", result.first); !s.ok()) {
+        return std::make_pair(std::move(s), std::move(result));
+    }
+    json_detail::obj_get_string(obj, "next_page_token", result.second);
     return std::make_pair(Status(), std::move(result));
 }
 

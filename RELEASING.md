@@ -52,16 +52,23 @@ spots do not accumulate across releases.
    npx --yes markdownlint-cli2 "**/*.md"
    ```
 
-2. Confirm `CMakeLists.txt` `PROJECT_VERSION` matches `X.Y.Z` and
-   `CHANGELOG.md` contains a populated `## [X.Y.Z]` section.
+2. Confirm `CMakeLists.txt` `PROJECT_VERSION`, `include/alpaca/markets/version.hpp`,
+   `vcpkg.json`, `ports/alpaca-markets-cpp/vcpkg.json`, `Formula/alpaca-markets-cpp.rb`,
+   and `docs/Doxyfile` match `X.Y.Z`, and confirm `CHANGELOG.md` contains a populated
+   `## [X.Y.Z]` section.
 3. Merge the release preparation pull request to the default branch and confirm
    CI is green across Linux, macOS, and Windows.
 4. Create and push a signed `vX.Y.Z` tag:
 
    ```sh
-   git tag -s vX.Y.Z -m "vX.Y.Z"
+   git tag -s vX.Y.Z -m "Release X.Y.Z"
    git push origin vX.Y.Z
    ```
 
-5. Verify `.github/workflows/release.yml` publishes the GitHub Release with the
+5. Populate the published `vX.Y.Z` source tarball SHA-256/SHA-512 checksums in
+   `Formula/alpaca-markets-cpp.rb`, `ports/alpaca-markets-cpp/portfile.cmake`, and
+   `versions/a-/alpaca-markets-cpp.json` via a follow-up pull request, and
+   dispatch `.github/workflows/docs.yml` on tag `vX.Y.Z` (`gh workflow run docs.yml --ref vX.Y.Z`)
+   so GitHub Pages publishes the tagged API reference.
+6. Verify `.github/workflows/release.yml` publishes the GitHub Release with the
    expected notes.

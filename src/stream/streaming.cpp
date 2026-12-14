@@ -37,7 +37,7 @@ constexpr std::string_view kAuthorizationStream = "authorization";
 constexpr std::string_view kListeningStream = "listening";
 constexpr std::string_view kTradeUpdatesStream = "trade_updates";
 constexpr std::string_view kAccountUpdatesStream = "account_updates";
-constexpr std::size_t kBufferShrinkThreshold = std::size_t{256} * 1024U;
+constexpr std::size_t kDefaultMaxFrameBytes = std::size_t{4} * 1024U * 1024U;
 constexpr std::size_t kMaxTxQueueSize = 1024U;
 
 std::string streamToString(StreamType stream) {
@@ -188,13 +188,23 @@ Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url) {
         return std::unexpected<Status>(Status(1, "WebSocket URL is missing a host"));
     }
 
-    const std::size_t slash = rest.find('/');
-    std::string_view authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
-    parsed.path = slash == std::string_view::npos ? std::string("/") : std::string(rest.substr(slash));
+    const std::size_t sep = rest.find_first_of("/?#");
+    std::string_view authority = sep == std::string_view::npos ? rest : rest.substr(0, sep);
+    if (sep == std::string_view::npos) {
+        parsed.path = "/";
+    } else if (rest[sep] == '/') {
+        parsed.path = std::string(rest.substr(sep));
+    } else {
+        parsed.path = "/" + std::string(rest.substr(sep));
+    }
 
     if (authority.empty() || authority.find('@') != std::string_view::npos ||
         authority.find(' ') != std::string_view::npos) {
         return std::unexpected<Status>(Status(1, "Invalid WebSocket authority"));
+    }
+    if (parsed.path.find(' ') != std::string::npos || parsed.path.find('#') != std::string::npos ||
+        parsed.path.find('\r') != std::string::npos || parsed.path.find('\n') != std::string::npos) {
+        return std::unexpected<Status>(Status(1, "Invalid WebSocket URL path"));
     }
 
     std::string_view host_part = authority;
@@ -420,6 +430,9 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         std::function<void(ConnectionState)> cb;
         {
             const std::lock_guard<std::mutex> lock(mutex);
+            if (!running && next != ConnectionState::Disconnected) {
+                return;
+            }
             if (state == next) {
                 return;
             }
@@ -506,16 +519,16 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 return;
             }
             if (reply.reply_type == ReplyType::Authorization) {
-                bool unauthorized = false;
+                bool authorized = false;
                 glz::generic_u64 data_root{};
                 if (!glz::read<json_detail::kReadOptions>(data_root, reply.data) && data_root.is_object()) {
                     std::string auth_status;
                     if (json_detail::obj_get_string(data_root.get_object(), "status", auth_status) &&
-                        auth_status == "unauthorized") {
-                        unauthorized = true;
+                        auth_status == "authorized") {
+                        authorized = true;
                     }
                 }
-                if (unauthorized) {
+                if (!authorized) {
                     emitError(Status(1, "Trading stream authentication rejected"));
                     requestStopInternal();
                 } else {
@@ -620,7 +633,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             }
             case LWS_CALLBACK_CLIENT_RECEIVE: {
                 const std::size_t max_bytes =
-                    self->config.max_frame_bytes == 0 ? std::size_t{4} * 1024U * 1024U : self->config.max_frame_bytes;
+                    self->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : self->config.max_frame_bytes;
                 if (len > max_bytes || self->rx_buffer.size() > max_bytes - len) {
                     self->rx_buffer.clear();
                     self->rx_buffer.shrink_to_fit();
@@ -632,12 +645,9 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 if (in != nullptr && len > 0) {
                     self->rx_buffer.append(static_cast<const char*>(in), len);
                 }
-                if (lws_is_final_fragment(wsi) != 0) {
-                    std::string completed = std::move(self->rx_buffer);
+                if (lws_is_final_fragment(wsi) != 0 && lws_remaining_packet_payload(wsi) == 0) {
+                    const std::string completed = std::move(self->rx_buffer);
                     self->rx_buffer.clear();
-                    if (self->rx_buffer.capacity() > kBufferShrinkThreshold) {
-                        self->rx_buffer.shrink_to_fit();
-                    }
                     self->handleFrame(completed);
                     bool stopping = false;
                     {
@@ -670,7 +680,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                     std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
                     std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
                     const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
-                    if (written < static_cast<int>(next_msg.size())) {
+                    if (written < 0 || static_cast<std::size_t>(written) < next_msg.size()) {
                         const Status err(1, "WebSocket write failed");
                         self->emitError(err);
                         self->requestStopInternal();
@@ -707,9 +717,15 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void serviceLoop(const ParsedWebSocketUrl& parsed) {
+        bool already_stopped = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
             service_tid = std::this_thread::get_id();
+            already_stopped = stop_requested;
+        }
+        if (already_stopped) {
+            finishService();
+            return;
         }
 
         keepOpenSslInitialized();
@@ -733,8 +749,10 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             cancel_context = ctx;
         }
 
+        const std::string header_host =
+            parsed.host.find(':') != std::string::npos ? ("[" + parsed.host + "]") : parsed.host;
         const bool default_port = (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80);
-        const std::string host_header = default_port ? parsed.host : (parsed.host + ":" + std::to_string(parsed.port));
+        const std::string host_header = default_port ? header_host : (header_host + ":" + std::to_string(parsed.port));
 
         lws_client_connect_info ccinfo{};
         ccinfo.context = ctx;
@@ -791,11 +809,21 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
 
     void finishService() {
         settleConnect(Status(1, "WebSocket service exited before connection"));
-        setState(ConnectionState::Disconnected);
+        std::function<void(ConnectionState)> cb;
+        bool state_changed = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
             running = false;
+            service_tid = std::thread::id{};
+            if (state != ConnectionState::Disconnected) {
+                state = ConnectionState::Disconnected;
+                cb = state_cb;
+                state_changed = true;
+            }
             cv.notify_all();
+        }
+        if (state_changed && cb) {
+            cb(ConnectionState::Disconnected);
         }
     }
 
@@ -914,6 +942,7 @@ Status Client::start() {
     }
 
     std::shared_ptr<Impl> shared = impl_;
+    std::function<void(ConnectionState)> connecting_cb;
     {
         const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
         if (shared->service_thread.joinable()) {
@@ -932,9 +961,16 @@ Status Client::start() {
             shared->tx_queue.clear();
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
+            if (shared->state != ConnectionState::Connecting) {
+                shared->state = ConnectionState::Connecting;
+                connecting_cb = shared->state_cb;
+            }
+            shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
+            shared->service_tid = shared->service_thread.get_id();
         }
-        shared->setState(ConnectionState::Connecting);
-        shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
+    }
+    if (connecting_cb) {
+        connecting_cb(ConnectionState::Connecting);
     }
 
     const std::chrono::seconds timeout = shared->config.connect_timeout > std::chrono::seconds::zero()
@@ -964,15 +1000,19 @@ void Client::stop() {
     }
     std::shared_ptr<Impl> shared = impl_;
     bool on_service_thread = false;
-    bool was_running = false;
+    std::function<void(ConnectionState)> disconnecting_cb;
     {
         const std::lock_guard<std::mutex> lock(shared->mutex);
-        was_running = shared->running;
         shared->stop_requested = true;
         on_service_thread = (std::this_thread::get_id() == shared->service_tid);
+        if (shared->running && shared->state != ConnectionState::Disconnecting &&
+            shared->state != ConnectionState::Disconnected) {
+            shared->state = ConnectionState::Disconnecting;
+            disconnecting_cb = shared->state_cb;
+        }
     }
-    if (was_running) {
-        shared->setState(ConnectionState::Disconnecting);
+    if (disconnecting_cb) {
+        disconnecting_cb(ConnectionState::Disconnecting);
     }
     shared->cancelService();
 
@@ -1023,6 +1063,11 @@ ConnectionState Client::state() const {
 Status Client::sendText(const std::string& payload) {
     if (!impl_) {
         return {1, "WebSocket client was moved from"};
+    }
+    const std::size_t max_bytes =
+        impl_->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : impl_->config.max_frame_bytes;
+    if (payload.size() > max_bytes) {
+        return {1, "Outbound WebSocket payload exceeds max_frame_bytes"};
     }
     return impl_->enqueueText(payload);
 }

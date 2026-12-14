@@ -76,5 +76,23 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (mode == "non_object_json") {
+        if (client.getSnapshots({"AAPL"}).first.ok()) {
+            return 1;
+        }
+        if (client.getLatestBars({"AAPL"}).first.ok()) {
+            return 1;
+        }
+        if (client.getTrades("AAPL", "", "", 1, "").first.ok()) {
+            return 1;
+        }
+        if (client.getQuotes("AAPL", "", "", 1, "").first.ok()) {
+            return 1;
+        }
+        if (!client.exerciseOptionPosition("AAPL").ok()) {
+            return 1;
+        }
+        return 0;
+    }
     return 2;
 }

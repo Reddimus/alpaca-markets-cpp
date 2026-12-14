@@ -4,4 +4,6 @@ alpaca_set_warnings(alpaca-cli)
 target_compile_features(alpaca-cli PRIVATE cxx_std_23)
 target_link_libraries(alpaca-cli PRIVATE alpaca::markets)
 
-install(TARGETS alpaca-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(NOT (ALPACA_MARKETS_BUILD_FUZZERS OR ALPACA_MARKETS_ENABLE_SANITIZERS OR ALPACA_MARKETS_ENABLE_THREAD_SANITIZER))
+    install(TARGETS alpaca-cli RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()

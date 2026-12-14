@@ -24,8 +24,14 @@ std::string extractHostname(const std::string& url) {
     } else if (host.starts_with("ws://")) {
         host = host.substr(5);
     }
-    if (const std::size_t slash = host.find('/'); slash != std::string::npos) {
-        host = host.substr(0, slash);
+    if (const std::size_t sep = host.find_first_of("/?#"); sep != std::string::npos) {
+        host = host.substr(0, sep);
+    }
+    if (!host.empty() && host.front() == '[') {
+        if (const std::size_t close = host.find(']'); close != std::string::npos) {
+            return host.substr(0, close + 1);
+        }
+        return host;
     }
     if (const std::size_t colon = host.find(':'); colon != std::string::npos) {
         host = host.substr(0, colon);
@@ -74,33 +80,53 @@ std::optional<std::string> readEnv(const std::string& primary, const std::string
     return readEnvVar(fallback.c_str());
 }
 
+std::optional<std::string> resolveConfiguredEnv(const std::string& alpaca_name, const std::string& configured_name,
+                                                std::string_view default_apca_name) {
+    if (!configured_name.empty() && configured_name != default_apca_name) {
+        return readEnv(configured_name, alpaca_name);
+    }
+    return readEnv(alpaca_name, configured_name);
+}
+
 }  // namespace
 
 Status Environment::parse() {
     const char* error_suffix = " environment variable not set";
 
-    if (std::optional<std::string> key = readEnv("ALPACA_MARKETS_KEY_ID", api_key_id_env_var_); key.has_value()) {
+    if (std::optional<std::string> key =
+            resolveConfiguredEnv("ALPACA_MARKETS_KEY_ID", api_key_id_env_var_, "APCA_API_KEY_ID");
+        key.has_value()) {
         api_key_id_ = std::move(*key);
     } else {
-        return {1, api_key_id_env_var_ + error_suffix};
+        const std::string& missing =
+            api_key_id_env_var_.empty() ? std::string("ALPACA_MARKETS_KEY_ID") : api_key_id_env_var_;
+        return {1, missing + error_suffix};
     }
 
-    if (std::optional<std::string> secret = readEnv("ALPACA_MARKETS_SECRET_KEY", api_secret_key_env_var_);
+    if (std::optional<std::string> secret =
+            resolveConfiguredEnv("ALPACA_MARKETS_SECRET_KEY", api_secret_key_env_var_, "APCA_API_SECRET_KEY");
         secret.has_value()) {
         api_secret_key_ = std::move(*secret);
     } else {
-        return {1, api_secret_key_env_var_ + error_suffix};
+        const std::string& missing =
+            api_secret_key_env_var_.empty() ? std::string("ALPACA_MARKETS_SECRET_KEY") : api_secret_key_env_var_;
+        return {1, missing + error_suffix};
     }
 
-    if (std::optional<std::string> trading = readEnv("ALPACA_MARKETS_TRADING_URL", trading_base_url_env_var_);
+    if (std::optional<std::string> trading =
+            resolveConfiguredEnv("ALPACA_MARKETS_TRADING_URL", trading_base_url_env_var_, "APCA_API_BASE_URL");
         trading.has_value()) {
         trading_base_url_ = ensureHttpsScheme(*trading);
     } else {
-        std::cerr << "Warning: " << trading_base_url_env_var_ << " not set, defaulting to paper trading URL\n";
+        const std::string_view missing = trading_base_url_env_var_.empty()
+                                             ? std::string_view("ALPACA_MARKETS_TRADING_URL")
+                                             : std::string_view(trading_base_url_env_var_);
+        std::cerr << "Warning: " << missing << " not set, defaulting to paper trading URL\n";
         trading_base_url_ = kTradingBaseURLPaper;
     }
 
-    if (std::optional<std::string> data = readEnv("ALPACA_MARKETS_DATA_URL", data_base_url_env_var_);
+    if (std::optional<std::string> data =
+            resolveConfiguredEnv("ALPACA_MARKETS_DATA_URL", data_base_url_env_var_, "APCA_API_DATA_URL");
         data.has_value()) {
         data_base_url_ = ensureHttpsScheme(*data);
     } else {
