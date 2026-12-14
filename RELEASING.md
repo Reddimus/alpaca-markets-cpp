@@ -25,7 +25,7 @@ evidence:
   reasonably possible.
 - **Time/space complexity and performance:** measured JSON parsing, allocation,
   and request throughput/latency under realistic workloads.
-- **UI/UX, animations, and visual fidelity** *(where applicable to generated
+- **UI/UX, animations, and visual fidelity** *(where applicable to rendered
   docs or CLI/example output)*: clear hierarchy, scannable layout, and readable
   presentation.
 - **User and contributor friendliness:** low-friction onboarding for both

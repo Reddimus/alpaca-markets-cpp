@@ -1,5 +1,6 @@
 #pragma once
 
+#include <expected>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -10,124 +11,83 @@ namespace alpaca::markets {
  * @brief The status of various Alpaca actions.
  */
 enum class ActionStatus {
+    /// Open orders or resources.
     Open,
+    /// Closed orders or resources.
     Closed,
+    /// Active assets or contracts.
     Active,
+    /// All statuses combined.
     All,
 };
 
 /**
- * @brief A helper to convert an ActionStatus to a string
+ * @brief Convert an ActionStatus to its API query string.
+ * @param status Action status enum value.
+ * @return Lowercase API string representation.
  */
 std::string actionStatusToString(ActionStatus status);
 
 /**
- * @brief A utility class which is used to express the state of operations.
- *
- * @code{.cpp}
- *   alpaca::markets::Status foobar() {
- *     SomeType na = doSomeWork();
- *     if (na->itWorked()) {
- *       return alpaca::markets::Status(0, "OK");
- *     } else {
- *       return alpaca::markets::Status(1, na->getErrorString());
- *     }
- *   }
- * @endcode
+ * @brief Result status expressing success (`code == 0`) or a typed error message.
  */
 class Status {
 public:
     /**
-     * @brief Default constructor
-     *
-     * Note that the default constructor initialized an alpaca::markets::Status instance
-     * to a state such that a successful operation is indicated.
+     * @brief Construct a Status with an optional code (0 indicates success).
+     * @param c Numeric status code (0 for OK, non-zero for error).
      */
     explicit Status(int c = 0) : code_(c), message_("OK") {}
 
     /**
-     * @brief A constructor which can be used to concisely express the status of
-     * an operation.
-     *
-     * @param c a status code. The idiom is that a zero status code indicates a
-     * successful operation and a non-zero status code indicates a failed
-     * operation.
-     * @param m a message indicating some extra detail regarding the operation.
-     * If all operations were successful, this message should be "OK".
-     * Otherwise, it doesn't matter what the string is, as long as both the
-     * setter and caller agree.
+     * @brief Construct a Status with an explicit code and message.
+     * @param c Status code (0 for OK, non-zero for failure).
+     * @param m Human-readable status or error message.
      */
     Status(int c, std::string m) : code_(c), message_(std::move(m)) {}
 
-public:
     /**
-     * @brief A getter for the status code property
-     *
-     * @return an integer representing the status code of the operation.
+     * @brief Return the numeric status code.
+     * @return Zero on success, non-zero on failure.
      */
     [[nodiscard]] int getCode() const { return code_; }
 
     /**
-     * @brief A getter for the message property
-     *
-     * @return a string representing arbitrary additional information about the
-     * success or failure of an operation. On successful operations, the idiom
-     * is for the message to be "OK"
+     * @brief Return the status or error message.
+     * @return Message string ("OK" on default success).
      */
     [[nodiscard]] std::string getMessage() const { return message_; }
 
     /**
-     * @brief A convenience method to check if the return code is 0
-     *
-     * @code{.cpp}
-     *   alpaca::markets::Status s = doSomething();
-     *   if (s.ok()) {
-     *     LOG(INFO) << "doing work";
-     *   } else {
-     *     LOG(ERROR) << s.toString();
-     *   }
-     * @endcode
-     *
-     * @return a boolean which is true if the status code is 0, false otherwise.
+     * @brief Check whether this status indicates success.
+     * @return True if `getCode() == 0`.
      */
     [[nodiscard]] bool ok() const { return getCode() == 0; }
 
     /**
-     * @brief A synonym for alpaca::markets::Status::getMessage()
-     *
-     * @see getMessage()
+     * @brief Synonym for getMessage().
+     * @return Status message string.
      */
     [[nodiscard]] std::string toString() const { return getMessage(); }
 
     /**
-     * @brief A synonym for alpaca::markets::Status::getMessage()
-     *
-     * @see getMessage()
+     * @brief Synonym for getMessage().
+     * @return Status message string.
      */
     [[nodiscard]] std::string what() const { return getMessage(); }
 
     /**
-     * @brief implicit conversion to bool
-     *
-     * Allows easy use of Status in an if statement, as below:
-     *
-     * @code{.cpp}
-     *   if (doSomethingThatReturnsStatus()) {
-     *     LOG(INFO) << "Success!";
-     *   }
-     * @endcode
+     * @brief Explicit boolean conversion returning ok().
      */
     explicit operator bool() const { return ok(); }
 
-    // Below operator implementations useful for testing with gtest
-
-    // Enables use of gtest (ASSERT|EXPECT)_EQ
+    /// Compare two Status objects for equality.
     bool operator==(const Status& rhs) const { return (code_ == rhs.getCode()) && (message_ == rhs.getMessage()); }
 
-    // Enables use of gtest (ASSERT|EXPECT)_NE
+    /// Compare two Status objects for inequality.
     bool operator!=(const Status& rhs) const { return !operator==(rhs); }
 
-    // Enables pretty-printing in gtest (ASSERT|EXPECT)_(EQ|NE)
+    /// Stream formatting operator for diagnostics and GoogleTest output.
     friend std::ostream& operator<<(std::ostream& os, const Status& s);
 
 private:
@@ -136,26 +96,70 @@ private:
 };
 
 /**
- * @brief API Error from Alpaca REST API responses.
- *
- * This class wraps the detailed error code and message supplied
- * by Alpaca's API for debugging purposes. Similar to the Go SDK's APIError.
- *
- * @code{.cpp}
- *   alpaca::markets::APIError err(422, 40010000, "insufficient qty available for order");
- *   std::cerr << err.what() << std::endl;
- *   // Output: insufficient qty available for order (HTTP 422, Code 40010000)
- * @endcode
+ * @brief C++23 `std::expected` result alias carrying either a value or a Status error.
+ * @tparam T Value type on success (may be `void`).
+ */
+template <typename T>
+using Expected = std::expected<T, Status>;
+
+/**
+ * @brief Alias for Expected<T>.
+ * @tparam T Value type on success (may be `void`).
+ */
+template <typename T>
+using Result = Expected<T>;
+
+/**
+ * @brief Convert a legacy `std::pair<Status, T>` result into `Expected<T>`.
+ * @tparam T Value type.
+ * @param result Pair containing status and model value.
+ * @return `Expected<T>` holding the value on success or `std::unexpected(status)` on failure.
+ */
+template <typename T>
+[[nodiscard]] inline Expected<T> toExpected(std::pair<Status, T>&& result) {
+    if (!result.first.ok()) {
+        return std::unexpected<Status>(std::move(result.first));
+    }
+    return std::move(result.second);
+}
+
+/**
+ * @brief Convert a `Status` into `Expected<void>`.
+ * @param status Status to convert.
+ * @return Empty `Expected<void>` on success or `std::unexpected(status)` on failure.
+ */
+[[nodiscard]] inline Expected<void> toExpectedStatus(Status status) {
+    if (!status.ok()) {
+        return std::unexpected<Status>(std::move(status));
+    }
+    return {};
+}
+
+/**
+ * @brief Convert an `Expected<T>` result into a legacy `std::pair<Status, T>`.
+ * @tparam T Default-constructible value type.
+ * @param result Expected value or Status error.
+ * @return Pair of `(Status(), value)` on success or `(error, T{})` on failure.
+ */
+template <typename T>
+[[nodiscard]] inline std::pair<Status, T> toPair(Expected<T>&& result) {
+    if (!result.has_value()) {
+        return std::make_pair(std::move(result.error()), T{});
+    }
+    return std::make_pair(Status(), std::move(result.value()));
+}
+
+/**
+ * @brief Detailed API error parsed from a non-2xx Alpaca REST response.
  */
 class APIError {
 public:
     /**
-     * @brief Construct an API error from HTTP response details
-     *
-     * @param http_status_code The HTTP status code from the response
-     * @param api_code The Alpaca-specific error code from JSON body
-     * @param message The error message from JSON body
-     * @param body The raw response body (optional)
+     * @brief Construct an APIError from HTTP response details.
+     * @param http_status_code HTTP status code.
+     * @param api_code Alpaca-specific numeric error code from JSON body.
+     * @param message Error message from JSON body or raw response.
+     * @param body Optional raw response body.
      */
     APIError(int http_status_code, int api_code, std::string message, std::string body = "")
         : http_status_code_(http_status_code),
@@ -164,34 +168,34 @@ public:
           body_(std::move(body)) {}
 
     /**
-     * @brief Get the HTTP status code
+     * @brief Return the HTTP status code.
      */
     [[nodiscard]] int getHTTPStatusCode() const { return http_status_code_; }
 
     /**
-     * @brief Get the Alpaca API error code
+     * @brief Return the Alpaca-specific numeric API code.
      */
     [[nodiscard]] int getAPICode() const { return api_code_; }
 
     /**
-     * @brief Get the error message
+     * @brief Return the parsed error message.
      */
     [[nodiscard]] const std::string& getMessage() const { return message_; }
 
     /**
-     * @brief Get the raw response body
+     * @brief Return the raw response body.
      */
     [[nodiscard]] const std::string& getBody() const { return body_; }
 
     /**
-     * @brief Get formatted error string similar to Go SDK
+     * @brief Format the error message with HTTP status and optional Alpaca code.
      */
     [[nodiscard]] std::string what() const;
 
     /**
-     * @brief Convert to Status for compatibility
+     * @brief Convert this APIError into a failed Status.
      */
-    [[nodiscard]] Status toStatus() const { return Status(1, what()); }
+    [[nodiscard]] Status toStatus() const { return {1, what()}; }
 
 private:
     int http_status_code_;

@@ -13,7 +13,6 @@ std::string actionStatusToString(ActionStatus status) {
         case ActionStatus::Active:
             return "active";
         case ActionStatus::All:
-            return "all";
         default:
             return "all";
     }

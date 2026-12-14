@@ -1,29 +1,90 @@
 BUILD_DIR ?= build
 CMAKE_BUILD_TYPE ?= Release
 CMAKE_ARGS ?=
-NPROC ?= 4
-SOURCES := $(shell find include src tests examples -type f \( -name '*.hpp' -o -name '*.cpp' \))
+CLANG_FORMAT ?= clang-format
+DOXYGEN ?= doxygen
+PYTHON ?= python3
+NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Linux)
+ASAN_OPTIONS_DEFAULT := detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1
+else
+ASAN_OPTIONS_DEFAULT := detect_stack_use_after_return=1:strict_string_checks=1
+endif
+SOURCES := $(shell find include src tests examples apps benchmarks 2>/dev/null -type f \( -name '*.hpp' -o -name '*.cpp' \))
 
-.PHONY: all configure build debug smart-build models rest stream test lint format clean consumers help
+.PHONY: all configure build debug cli smart-build models rest stream test lint format sanitize tsan tidy bench fuzz docs consumers clean help
+
 all: build
+
 configure:
 	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) $(CMAKE_ARGS)
+
 build: configure
 	cmake --build $(BUILD_DIR) --parallel $(NPROC)
+
 debug:
 	$(MAKE) build BUILD_DIR=build-debug CMAKE_BUILD_TYPE=Debug
+
+cli:
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) -DALPACA_MARKETS_BUILD_CLI=ON $(CMAKE_ARGS)
+	cmake --build $(BUILD_DIR) --target alpaca-cli --parallel $(NPROC)
+
 smart-build: build
+
 models rest stream: configure
 	cmake --build $(BUILD_DIR) --target alpaca_markets_$@ --parallel $(NPROC)
+
 test: build
 	ctest --test-dir $(BUILD_DIR) --output-on-failure
+
 lint:
-	clang-format --dry-run --Werror $(SOURCES)
+	$(CLANG_FORMAT) --dry-run --Werror $(SOURCES)
+	$(PYTHON) tools/cpp_auto_audit.py
+
 format:
-	clang-format -i $(SOURCES)
+	$(CLANG_FORMAT) -i $(SOURCES)
+
+sanitize:
+	cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_SANITIZERS=ON \
+		-DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+	cmake --build build-asan --parallel $(NPROC)
+	ASAN_OPTIONS=$${ASAN_OPTIONS:-$(ASAN_OPTIONS_DEFAULT)} \
+	UBSAN_OPTIONS=$${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1} \
+		ctest --test-dir build-asan --output-on-failure
+
+tsan:
+	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_THREAD_SANITIZER=ON \
+		-DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+	cmake --build build-tsan --parallel $(NPROC)
+	TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+		ctest --test-dir build-tsan --output-on-failure
+
+tidy:
+	cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_CLANG_TIDY=ON \
+		-DALPACA_MARKETS_BUILD_TESTS=OFF -DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+	cmake --build build-tidy --parallel $(NPROC)
+
+bench:
+	cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DALPACA_MARKETS_BUILD_BENCHMARKS=ON \
+		-DALPACA_MARKETS_BUILD_TESTS=OFF -DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+	cmake --build build-bench --target alpaca_markets_benchmarks --parallel $(NPROC)
+	./build-bench/benchmarks/alpaca_markets_benchmarks --benchmark_dry_run=true
+
+fuzz:
+	cmake -S . -B build-fuzz -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_BUILD_FUZZERS=ON \
+		-DALPACA_MARKETS_BUILD_TESTS=OFF -DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+	cmake --build build-fuzz --parallel $(NPROC)
+
+docs:
+	ALPACA_DOCS_VERSION="$$(bash tools/project_version.sh)" $(DOXYGEN) docs/Doxyfile
+
 consumers:
 	bash tools/test_consumers.sh $(CMAKE_ARGS)
+
 clean:
-	rm -rf $(BUILD_DIR) build-debug
+	rm -rf $(BUILD_DIR) build-debug build-asan build-tsan build-tidy build-bench build-fuzz build-docs
+
 help:
-	@echo 'build debug test lint format consumers clean models rest stream; NPROC=4, CMAKE_ARGS=...'
+	@echo 'Targets: build debug cli test lint format sanitize tsan tidy bench fuzz docs consumers clean models rest stream'
+	@echo 'Variables: NPROC=4, BUILD_DIR=build, CMAKE_BUILD_TYPE=Release, CMAKE_ARGS=..., CLANG_FORMAT=clang-format'

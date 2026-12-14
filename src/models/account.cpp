@@ -1,83 +1,91 @@
 #include <alpaca/markets/account.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status Account::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("account");
+namespace json_detail {
 
-    PARSE_BOOL(account_blocked, "account_blocked");
-    PARSE_STRING(account_number, "account_number");
-    PARSE_STRING(buying_power, "buying_power");
-    PARSE_STRING(cash, "cash");
-    PARSE_STRING(created_at, "created_at");
-    PARSE_STRING(currency, "currency");
-    PARSE_INT(daytrade_count, "daytrade_count");
-    PARSE_STRING(daytrading_buying_power, "daytrading_buying_power");
-    PARSE_STRING(equity, "equity");
-    PARSE_STRING(id, "id");
-    PARSE_STRING(initial_margin, "initial_margin");
-    PARSE_STRING(last_equity, "last_equity");
-    PARSE_STRING(last_maintenance_margin, "last_maintenance_margin");
-    PARSE_STRING(long_market_value, "long_market_value");
-    PARSE_STRING(maintenance_margin, "maintenance_margin");
-    PARSE_STRING(multiplier, "multiplier");
-    PARSE_BOOL(pattern_day_trader, "pattern_day_trader");
-    PARSE_STRING(portfolio_value, "portfolio_value");
-    PARSE_STRING(regt_buying_power, "regt_buying_power");
-    PARSE_STRING(short_market_value, "short_market_value");
-    PARSE_BOOL(shorting_enabled, "shorting_enabled");
-    PARSE_STRING(sma, "sma");
-    PARSE_STRING(status, "status");
-    PARSE_BOOL(trade_suspended_by_user, "trade_suspended_by_user");
-    PARSE_BOOL(trading_blocked, "trading_blocked");
-    PARSE_BOOL(transfers_blocked, "transfers_blocked");
-
+Status parseObject(const glz::generic_u64::object_t& node, Account& out) {
+    PARSE_BOOL(out.account_blocked, "account_blocked");
+    PARSE_STRING(out.account_number, "account_number");
+    PARSE_STRING(out.buying_power, "buying_power");
+    PARSE_STRING(out.cash, "cash");
+    PARSE_STRING(out.created_at, "created_at");
+    PARSE_STRING(out.currency, "currency");
+    PARSE_INT(out.daytrade_count, "daytrade_count");
+    PARSE_STRING(out.daytrading_buying_power, "daytrading_buying_power");
+    PARSE_STRING(out.equity, "equity");
+    PARSE_STRING(out.id, "id");
+    PARSE_STRING(out.initial_margin, "initial_margin");
+    PARSE_STRING(out.last_equity, "last_equity");
+    PARSE_STRING(out.last_maintenance_margin, "last_maintenance_margin");
+    PARSE_STRING(out.long_market_value, "long_market_value");
+    PARSE_STRING(out.maintenance_margin, "maintenance_margin");
+    PARSE_STRING(out.multiplier, "multiplier");
+    PARSE_BOOL(out.pattern_day_trader, "pattern_day_trader");
+    PARSE_STRING(out.portfolio_value, "portfolio_value");
+    PARSE_STRING(out.regt_buying_power, "regt_buying_power");
+    PARSE_STRING(out.short_market_value, "short_market_value");
+    PARSE_BOOL(out.shorting_enabled, "shorting_enabled");
+    PARSE_STRING(out.sma, "sma");
+    PARSE_STRING(out.status, "status");
+    PARSE_BOOL(out.trade_suspended_by_user, "trade_suspended_by_user");
+    PARSE_BOOL(out.trading_blocked, "trading_blocked");
+    PARSE_BOOL(out.transfers_blocked, "transfers_blocked");
     return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, AccountConfigurations& out) {
+    PARSE_STRING(out.dtbp_check, "dtbp_check");
+    PARSE_BOOL(out.no_shorting, "no_shorting");
+    PARSE_BOOL(out.suspend_trade, "suspend_trade");
+    PARSE_STRING(out.trade_confirm_email, "trade_confirm_email");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, TradeActivity& out) {
+    PARSE_STRING(out.activity_type, "activity_type");
+    PARSE_STRING(out.cum_qty, "cum_qty");
+    PARSE_STRING(out.id, "id");
+    PARSE_STRING(out.leaves_qty, "leaves_qty");
+    PARSE_STRING(out.order_id, "order_id");
+    PARSE_STRING(out.price, "price");
+    PARSE_STRING(out.qty, "qty");
+    PARSE_STRING(out.side, "side");
+    PARSE_STRING(out.symbol, "symbol");
+    PARSE_STRING(out.transaction_time, "transaction_time");
+    PARSE_STRING(out.type, "type");
+    return Status();
+}
+
+Status parseObject(const glz::generic_u64::object_t& node, NonTradeActivity& out) {
+    PARSE_STRING(out.activity_type, "activity_type");
+    PARSE_STRING(out.date, "date");
+    PARSE_STRING(out.id, "id");
+    PARSE_STRING(out.net_amount, "net_amount");
+    PARSE_STRING(out.per_share_amount, "per_share_amount");
+    PARSE_STRING(out.qty, "qty");
+    PARSE_STRING(out.symbol, "symbol");
+    return Status();
+}
+
+}  // namespace json_detail
+
+Status Account::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "account", *this);
 }
 
 Status AccountConfigurations::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("account configurations");
-
-    PARSE_STRING(dtbp_check, "dtbp_check");
-    PARSE_BOOL(no_shorting, "no_shorting");
-    PARSE_BOOL(suspend_trade, "suspend_trade");
-    PARSE_STRING(trade_confirm_email, "trade_confirm_email");
-
-    return Status();
+    return json_detail::parseJsonString(json, "account configurations", *this);
 }
 
 Status TradeActivity::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("trade activity");
-
-    PARSE_STRING(activity_type, "activity_type");
-    PARSE_STRING(cum_qty, "cum_qty");
-    PARSE_STRING(id, "id");
-    PARSE_STRING(leaves_qty, "leaves_qty");
-    PARSE_STRING(order_id, "order_id");
-    PARSE_STRING(price, "price");
-    PARSE_STRING(qty, "qty");
-    PARSE_STRING(side, "side");
-    PARSE_STRING(symbol, "symbol");
-    PARSE_STRING(transaction_time, "transaction_time");
-    PARSE_STRING(type, "type");
-
-    return Status();
+    return json_detail::parseJsonString(json, "trade activity", *this);
 }
 
 Status NonTradeActivity::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("non-trade activity");
-
-    PARSE_STRING(activity_type, "activity_type");
-    PARSE_STRING(date, "date");
-    PARSE_STRING(id, "id");
-    PARSE_STRING(net_amount, "net_amount");
-    PARSE_STRING(per_share_amount, "per_share_amount");
-    PARSE_STRING(qty, "qty");
-    PARSE_STRING(symbol, "symbol");
-
-    return Status();
+    return json_detail::parseJsonString(json, "non-trade activity", *this);
 }
 
 }  // namespace alpaca::markets

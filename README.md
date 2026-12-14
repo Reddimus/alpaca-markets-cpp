@@ -1,67 +1,51 @@
 # Alpaca Markets C++ SDK
 
+[![CI](https://github.com/Reddimus/alpaca-markets-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/Reddimus/alpaca-markets-cpp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Reddimus/alpaca-markets-cpp)](https://github.com/Reddimus/alpaca-markets-cpp/releases)
+[![C++23](https://img.shields.io/badge/C%2B%2B-23-blue.svg)](https://en.cppreference.com/w/cpp/23)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Reddimus)
 
-Third-party C++23 client for selected Alpaca Trading v2 and Market Data
-endpoints. Forked from archived `marpaia/alpaca-trade-api-cpp`.
+A lean, third-party C++23 SDK and read-only CLI for Alpaca Trading v2, Market Data v2, Crypto v1beta3, and TLS-verified WebSocket streaming. Originally forked from archived `marpaia/alpaca-trade-api-cpp` and modernized for C++23.
 
-## Build and test
+## What this SDK does
 
-Use CMake 3.31+, Git, a C++23 compiler (GCC 13+, Clang 19+ with
-libstdc++, Clang 18+ with libc++, or current MSVC), OpenSSL 3+, zlib,
-and optionally Brotli. Tests and consumer checks also need Python 3.
+- **Plain-language summary:** Connect C++ applications to Alpaca's stock, options, and crypto brokerage APIs with persistent HTTP/1.1 keep-alive connections, single-pass JSON decoding, and real-time TLS WebSocket streams.
+- **Modern C++23 + full compatibility:** Call `client.v2()` for `std::expected<T, Status>` (`Expected<T>`) results, or keep existing `std::pair<Status, T>` calls unchanged.
+- **Safe by default:** Unset trading URLs default to Paper Trading (`https://paper-api.alpaca.markets`). TLS certificate verification is enforced on both REST and WebSockets, redirects are disabled, and incoming payload/frame sizes are bounded.
 
-```sh
-# Ubuntu 24.04; install CMake 3.31+ separately if needed.
-sudo apt install build-essential git pkg-config libssl-dev zlib1g-dev libbrotli-dev clang-format
-# macOS: brew install cmake pkg-config openssl zlib brotli clang-format
-make build
-make test
-make lint
-make consumers
-```
+> **Paper vs. Live safety notice:** Always develop and test against Paper Trading (`https://paper-api.alpaca.markets`). Switch to Live Trading (`https://api.alpaca.markets`) only when you explicitly intend to route real capital. The opt-in `alpaca-cli` binary is strictly read-only and never submits or modifies orders.
 
-CMake fetches Glaze 9.0.0, cpp-httplib 0.63.0, and Google Test 1.18.0.
-`ALPACA_MARKETS_USE_SYSTEM_HTTPLIB=ON` uses an installed httplib 0.63+
-CMake package. `make debug` uses build-debug; add
-`CMAKE_ARGS=-DALPACA_MARKETS_ENABLE_SANITIZERS=ON` for ASan/UBSan on
-GCC/Clang. `make models`, `make rest`, and `make stream` build individual
-object modules. `make smart-build` is an alias for the incremental build.
+## Visual tour
 
-## Use in CMake
+![Alpaca CLI offline sample demo](docs/assets/demo.gif)
 
-```cmake
-include(FetchContent)
-FetchContent_Declare(alpaca_cpp
-    GIT_REPOSITORY https://github.com/Reddimus/alpaca-markets-cpp.git
-    GIT_TAG v0.2.0)
-FetchContent_MakeAvailable(alpaca_cpp)
-target_link_libraries(your_target PRIVATE alpaca::markets)
-```
+![Architecture overview](docs/assets/architecture.svg)
 
-Tests and examples default to OFF when embedded. For an installed SDK,
-run `cmake --install build --prefix /your/prefix`, then use
-`find_package(alpaca_markets CONFIG REQUIRED)` and the same target.
-OpenSSL, zlib, and enabled Brotli remain consumer dependencies; private
-JSON/HTTP headers are not installed.
+![REST keep-alive and WebSocket streaming flows](docs/assets/keepalive-ws-flow.svg)
 
-## Credentials and first request
+## Try the read-only CLI in one command
+
+Evaluators can inspect the SDK without credentials or network access using `--sample`:
 
 ```sh
-export ALPACA_MARKETS_KEY_ID="your-paper-key"
-export ALPACA_MARKETS_SECRET_KEY="your-paper-secret"
-# Optional; paper trading is the default.
-export ALPACA_MARKETS_TRADING_URL="https://paper-api.alpaca.markets"
+make cli && ./build/apps/alpaca-cli --sample
 ```
 
-Legacy `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `APCA_API_BASE_URL`,
-and `APCA_API_DATA_URL` are also accepted. The ALPACA_MARKETS names take
-precedence. `ALPACA_MARKETS_DATA_URL` defaults to `https://data.alpaca.markets`.
-REST base URLs contain scheme, host, and optional port; use HTTPS for
-credentials. `ALPACA_MARKETS_STREAM_URL` configures message scaffolding.
+With paper credentials exported (`ALPACA_MARKETS_KEY_ID` and `ALPACA_MARKETS_SECRET_KEY`), run read-only live checks:
+
+```sh
+./build/apps/alpaca-cli --status
+./build/apps/alpaca-cli --quote AAPL
+```
+
+## Quick start in C++23
+
+### C++23 `Expected<T>` API (`client.v2()`)
 
 ```cpp
 #include <alpaca/markets/markets.hpp>
+
 #include <iostream>
 
 int main() {
@@ -70,49 +54,143 @@ int main() {
         std::cerr << status.getMessage() << '\n';
         return 1;
     }
-    alpaca::markets::Client client(environment);
-    auto [status, account] = client.getAccount();
-    if (!status.ok()) {
-        std::cerr << status.getMessage() << '\n';
+
+    const alpaca::markets::Client client(environment);
+    alpaca::markets::Expected<alpaca::markets::Account> account = client.v2().getAccount();
+    if (!account) {
+        std::cerr << account.error().getMessage() << '\n';
         return 1;
     }
-    std::cout << account.id << '\n';
+
+    std::cout << account->id << " equity=$" << account->equity << '\n';
+    return 0;
 }
 ```
 
-Configure Environment before constructing Client, which keeps a copy.
-REST methods return Status with the model; check Status before using it.
-Expected HTTP/API/parse failures use Status; allocation failures can throw.
-Each call creates a transport. TLS certificate verification is enabled;
-redirects are disabled.
-Responses are limited to 64 MiB. Connection/read/write timeouts default to
-10/30/30 seconds. Nonpositive values use those defaults; positive values
-are capped at one day.
+### Legacy `std::pair<Status, T>` API and `$1.00` notional orders
 
-RetryConfig applies only to GET responses with status 429 or 5xx. The
-retry count is clamped to 0..100, delays to 0..one day, and invalid
-multipliers use 1. Network failures and writes receive one attempt.
-Defaults are three additional GET attempts with 100 ms exponential delay,
-capped at 5 seconds. Set max_retries to zero to disable retries.
+```cpp
+#include <alpaca/markets/markets.hpp>
 
-## Coverage and model behavior
+#include <iostream>
 
-See [Client declarations](include/alpaca/markets/rest/client.hpp) for
-implemented account, order, position, asset, watchlist, calendar, stock,
-crypto, option, news, and corporate-action methods. This is a selected
-endpoint client; it does not implement the entire Alpaca platform.
-`stream::Handler::run` returns an unsupported status: message generation
-and reply parsing exist, but no WebSocket transport is implemented.
+int main() {
+    alpaca::markets::Environment environment;
+    environment.setCredentials("paper-key", "paper-secret");
 
-Model JSON readers require a complete JSON object. Missing/null fields
-use defaults and successful reuse clears old fields. Integer IDs retain
-all 64 bits; fractional/out-of-range integer fields fail. Trade sizes,
-quote sizes, and bar volumes are double to retain fractional quantities.
-This changes their types from releases before 0.2.0. Validate Status after
-a failed parse; partial output is not a usable result.
+    const alpaca::markets::OrderRequest request =
+        alpaca::markets::OrderRequest::notionalOrder("AAPL", "1.00", alpaca::markets::OrderSide::Buy);
+    alpaca::markets::Expected<std::string> body = alpaca::markets::serializeOrderRequest(request);
+    if (!body) {
+        std::cerr << body.error().getMessage() << '\n';
+        return 1;
+    }
 
-Examples in build/examples read account information, market status, and
-latest quotes. Default tests use fixtures and a local HTTP server with
-dummy credentials; they do not place orders or require a live account.
-See [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASING.md](RELEASING.md),
-[CHANGELOG.md](CHANGELOG.md), and [SECURITY.md](SECURITY.md).
+    std::cout << *body << '\n';
+    return 0;
+}
+```
+
+### Real-time TLS WebSocket streaming
+
+```cpp
+#include <alpaca/markets/markets.hpp>
+
+#include <iostream>
+
+int main() {
+    alpaca::markets::Environment environment;
+    environment.setCredentials("paper-key", "paper-secret");
+
+    alpaca::markets::stream::StreamConfig config;
+    config.mode = alpaca::markets::stream::StreamMode::MarketData;
+    config.url = alpaca::markets::kMarketDataStreamURLIEX;
+    config.data_subscription.trades = {"AAPL"};
+    config.data_subscription.quotes = {"AAPL"};
+
+    alpaca::markets::stream::Client stream_client(environment, config);
+    stream_client.onDataMessage([](const alpaca::markets::stream::DataMessage& msg) {
+        if (msg.type == alpaca::markets::stream::DataMessageType::Trade && msg.trade.has_value()) {
+            std::cout << msg.symbol << " $" << msg.trade->price << '\n';
+        }
+    });
+    return 0;
+}
+```
+
+## Installation and CMake integration
+
+### Requirements
+
+- CMake 3.31+, C++23 compiler (GCC 13+, Clang 18+ with libc++ or Clang 19+ with libstdc++, AppleClang 16+, or MSVC 2022+)
+- OpenSSL 3+, zlib, `libwebsockets`, and optionally Brotli (Python 3 for loopback transport tests)
+- Private build-time dependencies fetched with pinned SHA-256 hashes: Glaze `v9.1.0`, cpp-httplib `v0.70.0`, GoogleTest `v1.18.0`, and opt-in Google Benchmark `v1.10.0` (none are installed or exposed in public headers)
+
+### CMake FetchContent
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    alpaca_cpp
+    GIT_REPOSITORY https://github.com/Reddimus/alpaca-markets-cpp.git
+    GIT_TAG v0.3.0
+)
+FetchContent_MakeAvailable(alpaca_cpp)
+target_link_libraries(your_target PRIVATE alpaca::markets)
+```
+
+Tests, examples, CLI, benchmarks, and fuzzers default to `OFF` when embedded.
+
+### Installed package (`find_package`), vcpkg, and Homebrew
+
+- **Installed CMake package:** `cmake --install build --prefix /your/prefix`, then `find_package(alpaca_markets 0.3.0 CONFIG REQUIRED)` and link `alpaca::markets`.
+- **vcpkg overlay port:** `ports/alpaca-markets-cpp/` and `versions/` provide static-library vcpkg registry scaffolding alongside root `vcpkg.json`.
+- **Homebrew formula:** `Formula/alpaca-markets-cpp.rb` installs both the SDK and `alpaca-cli`.
+
+## Build, test, and verification commands
+
+```sh
+# Ubuntu 24.04
+sudo apt install build-essential cmake ninja-build pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev clang-format-18
+# macOS
+brew install cmake ninja pkg-config openssl@3 zlib brotli libwebsockets
+
+make build        # Release build (library, tests, examples)
+make cli          # Build opt-in read-only alpaca-cli binary
+make test         # Run GTest, loopback WS, loopback HTTP keep-alive, property, and corpus tests
+make lint         # clang-format check + tools/cpp_auto_audit.py
+make sanitize     # Debug ASan + UBSan with strict halt_on_error
+make tsan         # Debug ThreadSanitizer
+make bench        # Google Benchmark dry-run (single-pass vs legacy double-serialization)
+make docs         # Doxygen 1.18 API reference (zero warnings)
+make consumers    # Installed + FetchContent consumer checks + README C++ compilation
+```
+
+## Credentials and runtime policies
+
+```sh
+export ALPACA_MARKETS_KEY_ID="your-paper-key"
+export ALPACA_MARKETS_SECRET_KEY="your-paper-secret"
+# Optional; defaults to Paper Trading
+export ALPACA_MARKETS_TRADING_URL="https://paper-api.alpaca.markets"
+export ALPACA_MARKETS_DATA_URL="https://data.alpaca.markets"
+export ALPACA_MARKETS_BROKER_URL="https://broker-api.sandbox.alpaca.markets"
+```
+
+Legacy `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `APCA_API_BASE_URL`, and `APCA_API_DATA_URL` remain supported (`ALPACA_MARKETS_*` takes precedence).
+
+- **Connection pooling:** `Client` maintains thread-safe idle keep-alive pools per host (Trading, Data, Broker/Sandbox) with lock-free network I/O, TLS verification enabled, redirects disabled, and a 64 MiB response cap.
+- **Timeouts & retries:** Default timeouts are 10 s connect / 30 s read / 30 s write (capped at 1 day). `RetryConfig` retries only `GET` HTTP 429 and 5xx responses (clamped to `0..100` retries with exponential backoff); writes (`POST`, `PUT`, `PATCH`, `DELETE`) always execute once.
+- **Data fidelity:** 64-bit integer IDs preserve full precision; trade/quote sizes and bar volumes use `double` for fractional equities and crypto; invalid numeric fields and trailing JSON are rejected; reused models reset cleanly.
+- **WebSocket safety:** `stream::Client` and `stream::Handler` run libwebsockets on a dedicated service thread, enforce `max_frame_bytes` (default 4 MiB), restrict OpenSSL trust to default system/OpenSSL verify paths, and support safe `stop()` from callbacks.
+
+## API coverage summary
+
+| Domain | Endpoints / Capabilities |
+| :--- | :--- |
+| **Trading v2** | Account, configurations, activities, orders (`OrderRequest` whole/fractional/`$1.00` notional/crypto/bracket/OTO/OCO, replace, cancel), positions (full/partial close, option exercise), assets, clock, calendar, watchlists, portfolio history, announcements, option contracts |
+| **Market Data v2** | Stock bars, latest/historical single & multi-symbol trades/quotes/bars, snapshots, auctions, news (`v1beta1`), corporate actions (`v1beta1`) |
+| **Crypto v1beta3** | Latest & historical trades, quotes, bars, snapshots, and L2 orderbooks (`US` & `Global` feeds) |
+| **WebSockets** | Trading Updates (`authenticate` + `listen` for `trade_updates`/`account_updates`) and Market Data v2 / Crypto v1beta3 (`auth` + `subscribe`/`unsubscribe` for `trades`/`quotes`/`bars`) |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md), [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md), and [SECURITY.md](SECURITY.md) for deeper guides.

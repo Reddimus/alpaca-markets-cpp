@@ -72,3 +72,21 @@ TEST(APIErrorTest, ToStatus) {
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.getMessage(), "Bad request (HTTP 400, Code 40010001)");
 }
+
+TEST(ExpectedTest, ConversionsPreserveValuesAndErrors) {
+    Expected<int> ok = toExpected(std::make_pair(Status(), 42));
+    ASSERT_TRUE(ok.has_value());
+    EXPECT_EQ(*ok, 42);
+
+    auto [ok_status, ok_val] = toPair(std::move(ok));
+    EXPECT_TRUE(ok_status.ok());
+    EXPECT_EQ(ok_val, 42);
+
+    Expected<int> failed = toExpected(std::make_pair(Status(1, "boom"), 7));
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().getMessage(), "boom");
+
+    Expected<void> void_err = toExpectedStatus(Status(1, "nope"));
+    EXPECT_FALSE(void_err.has_value());
+    EXPECT_TRUE(toExpectedStatus(Status()).has_value());
+}

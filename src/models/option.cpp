@@ -1,6 +1,6 @@
 #include <alpaca/markets/option.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
@@ -58,89 +58,74 @@ OptionStatus stringToOptionStatus(const std::string& s) {
     return OptionStatus::Active;
 }
 
-Status OptionContract::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("option contract");
+namespace json_detail {
 
-    PARSE_STRING(id, "id");
-    PARSE_STRING(symbol, "symbol");
-    PARSE_STRING(name, "name");
-    PARSE_BOOL(tradable, "tradable");
-    PARSE_STRING(underlying_symbol, "underlying_symbol");
-    PARSE_STRING(underlying_asset_id, "underlying_asset_id");
-    PARSE_STRING(strike_price, "strike_price");
-    PARSE_STRING(size, "size");
-    PARSE_STRING(expiration_date, "expiration_date");
-    PARSE_STRING(open_interest, "open_interest");
-    PARSE_STRING(open_interest_date, "open_interest_date");
-    PARSE_STRING(close_price, "close_price");
-    PARSE_STRING(close_price_date, "close_price_date");
+Status parseObject(const glz::generic_u64::object_t& node, OptionContract& out) {
+    PARSE_STRING(out.id, "id");
+    PARSE_STRING(out.symbol, "symbol");
+    PARSE_STRING(out.name, "name");
+    PARSE_BOOL(out.tradable, "tradable");
+    PARSE_STRING(out.underlying_symbol, "underlying_symbol");
+    PARSE_STRING(out.underlying_asset_id, "underlying_asset_id");
+    PARSE_STRING(out.strike_price, "strike_price");
+    PARSE_STRING(out.size, "size");
+    PARSE_STRING(out.expiration_date, "expiration_date");
+    PARSE_STRING(out.open_interest, "open_interest");
+    PARSE_STRING(out.open_interest_date, "open_interest_date");
+    PARSE_STRING(out.close_price, "close_price");
+    PARSE_STRING(out.close_price_date, "close_price_date");
 
-    // Parse status (string-typed enum)
-    {
-        std::string s;
-        if (json_detail::obj_get_string(node, "status", s)) {
-            status = stringToOptionStatus(s);
-        }
+    std::string field;
+    if (obj_get_string(node, "status", field)) {
+        out.status = stringToOptionStatus(field);
+    }
+    if (obj_get_string(node, "type", field)) {
+        out.type = stringToOptionType(field);
+    }
+    if (obj_get_string(node, "style", field)) {
+        out.style = stringToOptionStyle(field);
     }
 
-    // Parse type (call/put)
-    {
-        std::string s;
-        if (json_detail::obj_get_string(node, "type", s)) {
-            type = stringToOptionType(s);
-        }
-    }
-
-    // Parse style (american/european)
-    {
-        std::string s;
-        if (json_detail::obj_get_string(node, "style", s)) {
-            style = stringToOptionStyle(s);
-        }
-    }
-
-    // Parse deliverables array
-    glz::generic_u64::object_t::const_iterator del_it = node.find("deliverables");
+    const glz::generic_u64::object_t::const_iterator del_it = node.find("deliverables");
     if (del_it != node.end() && del_it->second.is_array()) {
-        for (const glz::generic_u64& item : del_it->second.get_array()) {
+        const glz::generic_u64::array_t& arr = del_it->second.get_array();
+        out.deliverables.reserve(arr.size());
+        for (const glz::generic_u64& item : arr) {
             if (!item.is_object()) {
                 continue;
             }
             const glz::generic_u64::object_t& item_obj = item.get_object();
             Deliverable del;
-            json_detail::obj_get_string(item_obj, "type", del.type);
-            json_detail::obj_get_string(item_obj, "symbol", del.symbol);
-            json_detail::obj_get_string(item_obj, "asset_id", del.asset_id);
-            json_detail::obj_get_string(item_obj, "amount", del.amount);
-            json_detail::obj_get_string(item_obj, "allocation_percentage", del.allocation_percentage);
-            json_detail::obj_get_string(item_obj, "settlement_type", del.settlement_type);
-            json_detail::obj_get_string(item_obj, "settlement_method", del.settlement_method);
-            json_detail::obj_get_bool(item_obj, "delayed_settlement", del.delayed_settlement);
-            deliverables.push_back(del);
+            obj_get_string(item_obj, "type", del.type);
+            obj_get_string(item_obj, "symbol", del.symbol);
+            obj_get_string(item_obj, "asset_id", del.asset_id);
+            obj_get_string(item_obj, "amount", del.amount);
+            obj_get_string(item_obj, "allocation_percentage", del.allocation_percentage);
+            obj_get_string(item_obj, "settlement_type", del.settlement_type);
+            obj_get_string(item_obj, "settlement_method", del.settlement_method);
+            obj_get_bool(item_obj, "delayed_settlement", del.delayed_settlement);
+            out.deliverables.push_back(std::move(del));
         }
     }
-
     return Status();
 }
 
-Status OptionContracts::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("option contracts");
-
-    // Parse option_contracts array
-    glz::generic_u64::object_t::const_iterator oc_it = node.find("option_contracts");
-    if (oc_it != node.end() && oc_it->second.is_array()) {
-        for (const glz::generic_u64& item : oc_it->second.get_array()) {
-            OptionContract contract;
-            if (Status status = contract.fromJSON(json_detail::write(item)); !status.ok()) {
-                return status;
-            }
-            option_contracts.push_back(contract);
-        }
+Status parseObject(const glz::generic_u64::object_t& node, OptionContracts& out) {
+    if (Status s = parseArrayField(node, "option_contracts", "option contract", out.option_contracts); !s.ok()) {
+        return s;
     }
-
-    PARSE_STRING(next_page_token, "next_page_token");
-
+    PARSE_STRING(out.next_page_token, "next_page_token");
     return Status();
+}
+
+}  // namespace json_detail
+
+Status OptionContract::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "option contract", *this);
+}
+
+Status OptionContracts::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "option contracts", *this);
 }
 
 }  // namespace alpaca::markets

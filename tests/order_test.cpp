@@ -139,3 +139,57 @@ TEST(OrderTest, FromJSONWithNotional) {
     EXPECT_TRUE(status.ok());
     EXPECT_EQ(order.notional, "1000.00");
 }
+
+TEST(OrderTest, FromJSONWithNestedLegsArray) {
+    const std::string json = R"({
+        "id": "parent-1",
+        "symbol": "AAPL",
+        "order_class": "bracket",
+        "qty": "10",
+        "side": "buy",
+        "type": "market",
+        "status": "new",
+        "legs": [
+            {"id": "tp-1", "symbol": "AAPL", "side": "sell", "type": "limit", "limit_price": "210.00", "status": "held"},
+            {"id": "sl-1", "symbol": "AAPL", "side": "sell", "type": "stop", "stop_price": "190.00", "status": "held"}
+        ]
+    })";
+
+    Order order;
+    ASSERT_TRUE(order.fromJSON(json).ok());
+    EXPECT_TRUE(order.legs);
+    EXPECT_EQ(order.order_class, "bracket");
+    ASSERT_EQ(order.leg_orders.size(), 2U);
+    EXPECT_EQ(order.leg_orders[0].id, "tp-1");
+    EXPECT_EQ(order.leg_orders[1].stop_price, "190.00");
+}
+
+TEST(OrderRequestTest, FractionalNotionalCryptoAndBracketSerialization) {
+    const OrderRequest eq = OrderRequest::notionalOrder("AAPL", "1.00", OrderSide::Buy, OrderTimeInForce::Day, "eq-1");
+    Expected<std::string> eq_json = serializeOrderRequest(eq);
+    ASSERT_TRUE(eq_json.has_value());
+    EXPECT_NE(eq_json->find(R"("notional":"1.00")"), std::string::npos);
+
+    const OrderRequest crypto = OrderRequest::cryptoNotionalOrder("BTC/USD", "1.00", OrderSide::Buy, "btc-1");
+    Expected<std::string> crypto_json = serializeOrderRequest(crypto);
+    ASSERT_TRUE(crypto_json.has_value());
+    EXPECT_NE(crypto_json->find(R"("time_in_force":"gtc")"), std::string::npos);
+
+    OrderRequest bracket = OrderRequest::fractionalOrder("AAPL", "1.5", OrderSide::Buy, OrderType::Limit,
+                                                         OrderTimeInForce::Day, "200.00", "brk-1");
+    bracket.order_class = OrderClass::Bracket;
+    bracket.take_profit = TakeProfitParams{"220.00"};
+    bracket.stop_loss = StopLossParams{"190.00", "189.50"};
+    Expected<std::string> brk_json = serializeOrderRequest(bracket);
+    ASSERT_TRUE(brk_json.has_value());
+    EXPECT_NE(brk_json->find(R"("order_class":"bracket")"), std::string::npos);
+    EXPECT_NE(brk_json->find(R"("take_profit")"), std::string::npos);
+    EXPECT_NE(brk_json->find(R"("stop_loss")"), std::string::npos);
+
+    ReplaceOrderRequest rep;
+    rep.qty = "2.25";
+    rep.limit_price = "201.00";
+    Expected<std::string> rep_json = serializeReplaceOrderRequest(rep);
+    ASSERT_TRUE(rep_json.has_value());
+    EXPECT_NE(rep_json->find(R"("qty":"2.25")"), std::string::npos);
+}

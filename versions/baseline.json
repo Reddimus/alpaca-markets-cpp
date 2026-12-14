@@ -1,0 +1,8 @@
+{
+  "default": {
+    "alpaca-markets-cpp": {
+      "baseline": "0.3.0",
+      "port-version": 0
+    }
+  }
+}

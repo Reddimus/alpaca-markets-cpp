@@ -1,39 +1,36 @@
 #include <alpaca/markets/quote.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status Quote::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("quote");
+namespace json_detail {
 
-    // Market Data API v2 field names
-    PARSE_DOUBLE(ask_price, "ap");          // ask price
-    PARSE_DOUBLE(ask_size, "as");           // ask size
-    PARSE_STRING(ask_exchange, "ax");       // ask exchange
-    PARSE_DOUBLE(bid_price, "bp");          // bid price
-    PARSE_DOUBLE(bid_size, "bs");           // bid size
-    PARSE_STRING(bid_exchange, "bx");       // bid exchange
-    PARSE_STRING(timestamp, "t");           // timestamp
-    PARSE_VECTOR_STRINGS(conditions, "c");  // conditions
-
+Status parseObject(const glz::generic_u64::object_t& node, Quote& out) {
+    PARSE_DOUBLE(out.ask_price, "ap");
+    PARSE_DOUBLE(out.ask_size, "as");
+    PARSE_STRING(out.ask_exchange, "ax");
+    PARSE_DOUBLE(out.bid_price, "bp");
+    PARSE_DOUBLE(out.bid_size, "bs");
+    PARSE_STRING(out.bid_exchange, "bx");
+    PARSE_STRING(out.timestamp, "t");
+    PARSE_VECTOR_STRINGS(out.conditions, "c");
     return Status();
 }
 
+Status parseObject(const glz::generic_u64::object_t& node, LatestQuote& out) {
+    PARSE_STRING(out.symbol, "symbol");
+    return parseNestedObject(node, "quote", "quote", out.quote);
+}
+
+}  // namespace json_detail
+
+Status Quote::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "quote", *this);
+}
+
 Status LatestQuote::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("latest quote");
-
-    PARSE_STRING(symbol, "symbol");
-
-    // v2 API: quote is under "quote" key
-    glz::generic_u64::object_t::const_iterator quote_it = node.find("quote");
-    if (quote_it != node.end() && quote_it->second.is_object()) {
-        if (Status status = quote.fromJSON(json_detail::write(quote_it->second)); !status.ok()) {
-            return status;
-        }
-    }
-
-    return Status();
+    return json_detail::parseJsonString(json, "latest quote", *this);
 }
 
 }  // namespace alpaca::markets

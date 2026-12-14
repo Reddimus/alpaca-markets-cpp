@@ -8,59 +8,39 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief Image associated with a news article
- */
+/// Image metadata attached to a news article.
 struct NewsImage {
-    std::string size;  // "large", "small", "thumb"
-    std::string url;
+    std::string size;  ///< Size label (`"large"`, `"small"`, or `"thumb"`).
+    std::string url;   ///< Image URL.
 };
 
-/**
- * @brief A type representing a news article.
- */
+/// Single financial news article from Market Data v1beta1.
 class News {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this News article.
     Status fromJSON(const std::string& json);
 
-public:
-    uint64_t id = 0;
-    std::string headline;
-    std::string author;
-    std::string created_at;
-    std::string updated_at;
-    std::string summary;
-    std::string content;
-    std::string url;
-    std::vector<NewsImage> images;
-    std::vector<std::string> symbols;
-    std::string source;
+    uint64_t id = 0;                   ///< 64-bit article identifier.
+    std::string headline;              ///< Article headline.
+    std::string author;                ///< Article author.
+    std::string created_at;            ///< Publication timestamp (RFC3339).
+    std::string updated_at;            ///< Last update timestamp (RFC3339).
+    std::string summary;               ///< Short article summary.
+    std::string content;               ///< Full HTML/text content when requested.
+    std::string url;                   ///< Source URL.
+    std::vector<NewsImage> images;     ///< Attached thumbnail/article images.
+    std::vector<std::string> symbols;  ///< Tagged ticker symbols.
+    std::string source;                ///< Publisher source identifier.
 };
 
-/**
- * @brief Response containing multiple news articles with pagination
- */
+/// Paginated news articles envelope.
 class NewsArticles {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this NewsArticles envelope.
     Status fromJSON(const std::string& json);
 
-public:
-    std::vector<News> news;
-    std::string next_page_token;
+    std::vector<News> news;       ///< Articles in this page.
+    std::string next_page_token;  ///< Continuation token for pagination.
 };
 
 }  // namespace alpaca::markets

@@ -1,0 +1,69 @@
+name: Docs
+
+on:
+  pull_request:
+    paths:
+      - "include/**"
+      - "docs/**"
+      - "*.md"
+      - "CMakeLists.txt"
+      - "Makefile"
+      - "tools/project_version.sh"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Require a release tag for deployment
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          expected="v$(./tools/project_version.sh)"
+          test "$GITHUB_REF" = "refs/tags/$expected" || {
+            echo "::error::Dispatch docs from the matching release tag ($expected)"
+            exit 1
+          }
+      - name: Install Doxygen 1.18.0
+        env:
+          DOXYGEN_SHA256: 14fa81bdc34171edb5f1f02b1d60e74802f0439b77fa44e592565d517d72df90
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/doxygen.tar.gz" \
+            https://github.com/doxygen/doxygen/releases/download/Release_1_18_0/doxygen-1.18.0.linux.bin.tar.gz
+          echo "$DOXYGEN_SHA256  $RUNNER_TEMP/doxygen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/doxygen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/doxygen-1.18.0/bin" >> "$GITHUB_PATH"
+      - name: Build API reference
+        run: make docs
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          path: build-docs/html
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

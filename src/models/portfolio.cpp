@@ -1,20 +1,25 @@
 #include <alpaca/markets/portfolio.hpp>
 
-#include "../detail/json.hpp"
+#include "../detail/model_parse.hpp"
 
 namespace alpaca::markets {
 
-Status PortfolioHistory::fromJSON(const std::string& json) {
-    JSON_FROMJSON_PRELUDE("portfolio history");
+namespace json_detail {
 
-    PARSE_DOUBLE(base_value, "base_value");
-    PARSE_VECTOR_DOUBLES(equity, "equity");
-    PARSE_VECTOR_DOUBLES(profit_loss, "profit_loss");
-    PARSE_VECTOR_DOUBLES(profit_loss_pct, "profit_loss_pct");
-    PARSE_STRING(timeframe, "timeframe");
-    PARSE_VECTOR_UINT64(timestamp, "timestamp");
-
+Status parseObject(const glz::generic_u64::object_t& node, PortfolioHistory& out) {
+    PARSE_DOUBLE(out.base_value, "base_value");
+    PARSE_VECTOR_DOUBLES(out.equity, "equity");
+    PARSE_VECTOR_DOUBLES(out.profit_loss, "profit_loss");
+    PARSE_VECTOR_DOUBLES(out.profit_loss_pct, "profit_loss_pct");
+    PARSE_STRING(out.timeframe, "timeframe");
+    PARSE_VECTOR_UINT64(out.timestamp, "timestamp");
     return Status();
+}
+
+}  // namespace json_detail
+
+Status PortfolioHistory::fromJSON(const std::string& json) {
+    return json_detail::parseJsonString(json, "portfolio history", *this);
 }
 
 }  // namespace alpaca::markets

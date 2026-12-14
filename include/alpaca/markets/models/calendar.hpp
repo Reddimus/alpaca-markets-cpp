@@ -6,24 +6,15 @@
 
 namespace alpaca::markets {
 
-/**
- * @brief A type representing a calendar day.
- */
+/// Single market calendar trading day from `/v2/calendar`.
 class Date {
 public:
-    /**
-     * @brief A method for deserializing JSON into the current object state.
-     *
-     * @param json The JSON string
-     *
-     * @return a Status indicating the success or failure of the operation.
-     */
+    /// Deserialize a JSON object into this Date.
     Status fromJSON(const std::string& json);
 
-public:
-    std::string close;
-    std::string date;
-    std::string open;
+    std::string close;  ///< Market close time (`HH:MM`).
+    std::string date;   ///< Calendar date (`YYYY-MM-DD`).
+    std::string open;   ///< Market open time (`HH:MM`).
 };
 
 }  // namespace alpaca::markets

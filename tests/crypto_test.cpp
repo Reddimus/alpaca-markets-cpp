@@ -175,3 +175,19 @@ TEST(CryptoTradeTest, FromJSONParseError) {
     Status status = trade.fromJSON("invalid json");
     EXPECT_FALSE(status.ok());
 }
+
+TEST(CryptoOrderbookTest, FromJSON) {
+    const std::string json = R"({
+        "t": "2026-01-10T15:30:00Z",
+        "b": [{"p": 95000.5, "s": 0.25}, {"p": 94999.0, "s": 1.1}],
+        "a": [{"p": 95001.0, "s": 0.5}]
+    })";
+    CryptoOrderbook book;
+    ASSERT_TRUE(book.fromJSON(json).ok());
+    EXPECT_EQ(book.timestamp, "2026-01-10T15:30:00Z");
+    ASSERT_EQ(book.bids.size(), 2U);
+    EXPECT_DOUBLE_EQ(book.bids[0].price, 95000.5);
+    EXPECT_DOUBLE_EQ(book.bids[0].size, 0.25);
+    ASSERT_EQ(book.asks.size(), 1U);
+    EXPECT_DOUBLE_EQ(book.asks[0].price, 95001.0);
+}

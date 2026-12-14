@@ -17,7 +17,7 @@ build/
 *.so
 *.dylib
 
-# CMake generated files
+# CMake build outputs
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake

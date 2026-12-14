@@ -27,7 +27,7 @@ jobs:
         # `project(alpaca_markets VERSION X.Y.Z ...)` field in
         # CMakeLists.txt. Without this guard the two can drift
         # silently and corrupt `find_package(alpaca_markets VERSION
-        # X.Y.Z)` consumer queries (the generated
+        # X.Y.Z)` consumer queries (the emitted
         # alpaca_marketsConfigVersion.cmake tracks PROJECT_VERSION).
         # NOTE: CMake project name is `alpaca_markets` (underscore),
         # not the repo name `alpaca-markets-cpp`. ALIAS is

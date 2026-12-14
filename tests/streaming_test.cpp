@@ -70,3 +70,44 @@ TEST(ParseReplyTest, UnknownStream) {
     auto [status, reply] = parseReply(json);
     EXPECT_FALSE(status.ok());
 }
+
+TEST(StreamUrlTest, ValidAndInvalidUrls) {
+    alpaca::markets::Expected<ParsedWebSocketUrl> wss = parseWebSocketUrl("wss://stream.data.alpaca.markets/v2/iex");
+    ASSERT_TRUE(wss.has_value());
+    EXPECT_TRUE(wss->use_tls);
+    EXPECT_EQ(wss->host, "stream.data.alpaca.markets");
+    EXPECT_EQ(wss->port, 443U);
+    EXPECT_EQ(wss->path, "/v2/iex");
+
+    alpaca::markets::Expected<ParsedWebSocketUrl> ws = parseWebSocketUrl("ws://127.0.0.1:8080/stream");
+    ASSERT_TRUE(ws.has_value());
+    EXPECT_FALSE(ws->use_tls);
+    EXPECT_EQ(ws->host, "127.0.0.1");
+    EXPECT_EQ(ws->port, 8080U);
+    EXPECT_EQ(ws->path, "/stream");
+
+    EXPECT_FALSE(parseWebSocketUrl("https://api.alpaca.markets").has_value());
+    EXPECT_FALSE(parseWebSocketUrl("wss://api.alpaca.markets:70000/stream").has_value());
+    EXPECT_FALSE(parseWebSocketUrl("wss://api.alpaca.markets/stream\r\n").has_value());
+}
+
+TEST(DataStreamMessagesTest, AuthSubscribeAndDecodeFrames) {
+    const MessageGenerator gen;
+    EXPECT_NE(gen.dataAuthentication("k", "s").find(R"("action":"auth")"), std::string::npos);
+
+    DataStreamSubscription sub;
+    sub.trades = {"AAPL"};
+    sub.quotes = {"MSFT"};
+    sub.bars = {"NVDA"};
+    EXPECT_NE(gen.dataSubscribe(sub).find(R"("action":"subscribe")"), std::string::npos);
+    EXPECT_NE(gen.dataUnsubscribe(sub).find(R"("action":"unsubscribe")"), std::string::npos);
+
+    const std::string frame = R"([{"T":"success","msg":"authenticated"},{"T":"error","code":402,"msg":"auth failed"}])";
+    alpaca::markets::Expected<std::vector<DataMessage>> parsed = parseDataMessages(frame);
+    ASSERT_TRUE(parsed.has_value());
+    ASSERT_EQ(parsed->size(), 2U);
+    EXPECT_EQ((*parsed)[0].type, DataMessageType::Success);
+    EXPECT_EQ((*parsed)[0].message, "authenticated");
+    EXPECT_EQ((*parsed)[1].type, DataMessageType::Error);
+    EXPECT_EQ((*parsed)[1].error_code, 402);
+}

@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">alpaca-markets-cpp v0.3.0 Architecture</title>
+  <desc id="arch-desc">Public C++23 API layer above three OBJECT modules (models, rest, stream) with private Glaze, cpp-httplib, and libwebsockets boundaries.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .bg { fill: #0f172a; rx: 14; }
+      .panel { fill: #1e293b; stroke: #334155; stroke-width: 1.5; rx: 10; }
+      .pub { fill: #172554; stroke: #3b82f6; stroke-width: 1.5; rx: 10; }
+      .mod { fill: #1e293b; stroke: #38bdf8; stroke-width: 1.5; rx: 10; }
+      .priv { fill: #1f2937; stroke: #a855f7; stroke-width: 1.5; stroke-dasharray: 5 4; rx: 10; }
+      .sys { fill: #064e3b; stroke: #10b981; stroke-width: 1.5; rx: 10; }
+      .h1 { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f8fafc; }
+      .h2 { font: 600 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e2e8f0; }
+      .sub { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }
+      .tag { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #7dd3fc; }
+      .ptag { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #d8b4fe; }
+      .stag { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #6ee7b7; }
+      .wire { stroke: #64748b; stroke-width: 1.8; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="920" height="420"/>
+  <text class="h1" x="28" y="38">alpaca-markets-cpp v0.3.0 — Modular C++23 Architecture</text>
+  <text class="sub" x="28" y="58">Public API exposes zero JSON/HTTP/WebSocket headers; private transports stay behind alpaca::markets</text>
+
+  <!-- Public API layer -->
+  <rect class="pub" x="28" y="76" width="864" height="72"/>
+  <text class="h2" x="48" y="102">Public C++23 Surface  (include/alpaca/markets/)</text>
+  <text class="sub" x="48" y="124">Client::v2() -&gt; Expected&lt;T&gt;  |  Legacy std::pair&lt;Status, T&gt;  |  OrderRequest  |  stream::Client &amp; Handler  |  alpaca-cli</text>
+
+  <!-- Arrows down to modules -->
+  <line class="wire" x1="168" y1="148" x2="168" y2="178"/>
+  <line class="wire" x1="460" y1="148" x2="460" y2="178"/>
+  <line class="wire" x1="752" y1="148" x2="752" y2="178"/>
+
+  <!-- Three OBJECT modules -->
+  <rect class="mod" x="28" y="180" width="276" height="96"/>
+  <text class="tag" x="46" y="202">OBJECT MODULE</text>
+  <text class="h2" x="46" y="224">alpaca_markets_models</text>
+  <text class="sub" x="46" y="244">Single-pass AST + FastBar decode</text>
+  <text class="sub" x="46" y="262">64-bit IDs, fractional qty, validation</text>
+
+  <rect class="mod" x="322" y="180" width="276" height="96"/>
+  <text class="tag" x="340" y="202">OBJECT MODULE</text>
+  <text class="h2" x="340" y="224">alpaca_markets_rest</text>
+  <text class="sub" x="340" y="244">Thread-safe keep-alive host pools</text>
+  <text class="sub" x="340" y="262">Trading v2, Data v2, Crypto v1beta3</text>
+
+  <rect class="mod" x="616" y="180" width="276" height="96"/>
+  <text class="tag" x="634" y="202">OBJECT MODULE</text>
+  <text class="h2" x="634" y="224">alpaca_markets_stream</text>
+  <text class="sub" x="634" y="244">Dedicated WS service thread</text>
+  <text class="sub" x="634" y="262">Bounded frames, auth + subscribe</text>
+
+  <!-- Arrows down to private/system deps -->
+  <line class="wire" x1="168" y1="276" x2="168" y2="306"/>
+  <line class="wire" x1="460" y1="276" x2="460" y2="306"/>
+  <line class="wire" x1="752" y1="276" x2="752" y2="306"/>
+
+  <!-- Private and system boundaries -->
+  <rect class="priv" x="28" y="308" width="276" height="84"/>
+  <text class="ptag" x="46" y="330">PRIVATE (NEVER INSTALLED)</text>
+  <text class="h2" x="46" y="352">Glaze v9.1.0</text>
+  <text class="sub" x="46" y="372">Compile-time reflection &amp; JSON</text>
+
+  <rect class="priv" x="322" y="308" width="276" height="84"/>
+  <text class="ptag" x="340" y="330">PRIVATE (NEVER INSTALLED)</text>
+  <text class="h2" x="340" y="352">cpp-httplib v0.70.0</text>
+  <text class="sub" x="340" y="372">HTTP/1.1 Keep-Alive + zlib/Brotli</text>
+
+  <rect class="sys" x="616" y="308" width="276" height="84"/>
+  <text class="stag" x="634" y="330">SYSTEM TLS &amp; WS STACK</text>
+  <text class="h2" x="634" y="352">libwebsockets + OpenSSL 3</text>
+  <text class="sub" x="634" y="372">Strict cert verification + CA isolation</text>
+</svg>
