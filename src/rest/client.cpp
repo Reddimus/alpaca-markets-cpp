@@ -686,7 +686,7 @@ std::pair<Status, Position> Client::closePosition(const std::string& symbol, con
 
 Status Client::exerciseOptionPosition(const std::string& symbol_or_contract_id) const {
     if (symbol_or_contract_id.empty()) {
-        return Status(1, "Option symbol or contract ID must be non-empty");
+        return {1, "Option symbol or contract ID must be non-empty"};
     }
     const std::string url = "/v2/positions/" + encodeComponent(symbol_or_contract_id) + "/exercise";
     Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Post, url, "", 204);
