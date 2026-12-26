@@ -46,6 +46,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode()
             self.reply(200, body, keep_alive=True)
             return
+        elif self.mode == "reused_timeout":
+            assert self.path in ("/v2/clock", "/v2/account"), self.path
+            if self.path == "/v2/clock":
+                self.reply(200, b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}', keep_alive=True)
+                return
+            time.sleep(2)
+            self.reply(200, b'{"id":"acct-1","status":"ACTIVE"}', keep_alive=False)
+            return
+        elif self.mode == "stale_keepalive":
+            assert self.path in ("/v2/clock", "/v2/account"), self.path
+            if self.path == "/v2/clock":
+                # Claim keep-alive in response headers, then close the socket immediately so the
+                # next pooled request sees a stale keep-alive socket and reconnects transparently.
+                self.send_response(200)
+                body = b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.reply(200, b'{"id":"acct-1","status":"ACTIVE"}', keep_alive=True)
+            return
         elif self.mode == "non_object_json":
             self.reply(200, b"[]", keep_alive=True)
             return
@@ -140,7 +165,7 @@ environment.update(
     ALPACA_MARKETS_STREAM_URL="ws://127.0.0.1/unused",
 )
 try:
-    for mode, expected in [("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6), ("order_and_v2", 3), ("non_object_json", 5)]:
+    for mode, expected in [("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6), ("order_and_v2", 3), ("non_object_json", 5), ("reused_timeout", 2), ("stale_keepalive", 2)]:
         Handler.mode, Handler.attempts, Handler.posted_bodies = mode, 0, []
         server.accepted_connections = 0
         subprocess.run([sys.argv[1], mode], env=environment, check=True, timeout=8)

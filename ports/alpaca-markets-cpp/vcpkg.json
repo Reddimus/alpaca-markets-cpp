@@ -1,6 +1,6 @@
 {
   "name": "alpaca-markets-cpp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "C++23 SDK for Alpaca Trading v2, Market Data v2, Crypto v1beta3, and TLS WebSocket streaming",
   "homepage": "https://github.com/Reddimus/alpaca-markets-cpp",
   "license": "MIT",

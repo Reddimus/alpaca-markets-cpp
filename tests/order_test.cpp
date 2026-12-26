@@ -222,6 +222,31 @@ TEST(ClientValidationTest, RejectsEmptyIdsAndInvalidClosePositionArgsBeforeNetwo
     EXPECT_FALSE(client.closePosition("AAPL", "", "0").first.ok());
     EXPECT_FALSE(client.closePosition("AAPL", "", "100.5").first.ok());
     EXPECT_FALSE(client.exerciseOptionPosition("").ok());
+    EXPECT_FALSE(client.getOrder("").first.ok());
+    EXPECT_FALSE(client.getOrderByClientOrderID("").first.ok());
+    EXPECT_FALSE(client.getPosition("").first.ok());
+    EXPECT_FALSE(client.getAsset("").first.ok());
+    EXPECT_FALSE(client.getWatchlist("").first.ok());
+    EXPECT_FALSE(client.updateWatchlist("", "w", {"AAPL"}).first.ok());
+    EXPECT_FALSE(client.deleteWatchlist("").ok());
+    EXPECT_FALSE(client.addSymbolToWatchlist("", "AAPL").first.ok());
+    EXPECT_FALSE(client.addSymbolToWatchlist("wl-1", "").first.ok());
+    EXPECT_FALSE(client.removeSymbolFromWatchlist("", "AAPL").first.ok());
+    EXPECT_FALSE(client.removeSymbolFromWatchlist("wl-1", "").first.ok());
+    EXPECT_FALSE(client.getAnnouncement("").first.ok());
+    EXPECT_FALSE(client.getOptionContract("").first.ok());
+    EXPECT_FALSE(client.getLatestTrade("").first.ok());
+    EXPECT_FALSE(client.getLatestQuote("").first.ok());
+    EXPECT_FALSE(client.getSnapshot("").first.ok());
+    EXPECT_FALSE(client.getLatestBar("").first.ok());
+    EXPECT_FALSE(client.getTrades("").first.ok());
+    EXPECT_FALSE(client.getQuotes("").first.ok());
+    EXPECT_FALSE(client.getAuctions("").first.ok());
+    EXPECT_FALSE(client.getLatestCryptoTrade("").first.ok());
+    EXPECT_FALSE(client.getLatestCryptoQuote("").first.ok());
+    EXPECT_FALSE(client.getLatestCryptoBar("").first.ok());
+    EXPECT_FALSE(client.getLatestCryptoOrderbook("").first.ok());
+    EXPECT_FALSE(client.getCryptoSnapshot("").first.ok());
 }
 
 TEST(ConfigAndUrlTest, CustomEnvNamesTakePrecedenceAndIpv6HostsPreserveBrackets) {

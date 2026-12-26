@@ -3,6 +3,7 @@
 #include <glaze/glaze.hpp>
 #include <glaze/json/generic.hpp>
 #include <libwebsockets.h>
+#include <openssl/crypto.h>
 #include <openssl/opensslv.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -209,6 +210,7 @@ Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url) {
 
     std::string_view host_part = authority;
     std::string_view port_part;
+    bool has_port = false;
     if (authority.front() == '[') {
         const std::size_t close = authority.find(']');
         if (close == std::string_view::npos || close <= 1) {
@@ -220,10 +222,12 @@ Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url) {
             if (suffix.front() != ':') {
                 return std::unexpected<Status>(Status(1, "Invalid port delimiter in WebSocket URL"));
             }
+            has_port = true;
             port_part = suffix.substr(1);
         }
     } else if (const std::size_t colon = authority.rfind(':'); colon != std::string_view::npos) {
         host_part = authority.substr(0, colon);
+        has_port = true;
         port_part = authority.substr(colon + 1);
         if (host_part.find(':') != std::string_view::npos) {
             return std::unexpected<Status>(Status(1, "Unbracketed IPv6 literal in WebSocket URL"));
@@ -235,7 +239,10 @@ Expected<ParsedWebSocketUrl> parseWebSocketUrl(std::string_view url) {
     }
     parsed.host = std::string(host_part);
 
-    if (!port_part.empty()) {
+    if (has_port) {
+        if (port_part.empty()) {
+            return std::unexpected<Status>(Status(1, "WebSocket URL port cannot be empty"));
+        }
         unsigned int port_val = 0;
         const std::from_chars_result res =
             std::from_chars(port_part.data(), port_part.data() + port_part.size(), port_val);
@@ -426,6 +433,36 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         retry_policy.secs_since_valid_hangup = clampSeconds(config.idle_timeout, 60);
     }
 
+    ~Impl() noexcept {
+        cleanseTxQueueLocked();
+        if (service_thread.joinable()) {
+            if (service_thread.get_id() == std::this_thread::get_id()) {
+                service_thread.detach();
+            } else {
+                service_thread.join();
+            }
+        }
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
+
+    static void cleanseText(std::string& text) noexcept {
+        if (!text.empty()) {
+            OPENSSL_cleanse(text.data(), text.size());
+            text.clear();
+        }
+    }
+
+    void cleanseTxQueueLocked() noexcept {
+        for (std::string& entry : tx_queue) {
+            cleanseText(entry);
+        }
+        tx_queue.clear();
+    }
+
     void setState(ConnectionState next) {
         std::function<void(ConnectionState)> cb;
         {
@@ -552,6 +589,14 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         }
         const MessageGenerator gen;
         for (const DataMessage& msg : *parsed) {
+            bool stopping = false;
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                stopping = stop_requested;
+            }
+            if (stopping) {
+                break;
+            }
             if (msg.type == DataMessageType::Success) {
                 if (msg.message == "connected" && config.auto_authenticate && !sent_data_auth) {
                     sent_data_auth = true;
@@ -680,7 +725,10 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                     std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
                     std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
                     const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
-                    if (written < 0 || static_cast<std::size_t>(written) < next_msg.size()) {
+                    const std::size_t expected = next_msg.size();
+                    OPENSSL_cleanse(wire.data(), wire.size());
+                    cleanseText(next_msg);
+                    if (written < 0 || static_cast<std::size_t>(written) < expected) {
                         const Status err(1, "WebSocket write failed");
                         self->emitError(err);
                         self->requestStopInternal();
@@ -724,6 +772,17 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             already_stopped = stop_requested;
         }
         if (already_stopped) {
+            finishService();
+            return;
+        }
+
+        setState(ConnectionState::Connecting);
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            already_stopped = stop_requested;
+        }
+        if (already_stopped) {
+            setState(ConnectionState::Disconnecting);
             finishService();
             return;
         }
@@ -775,6 +834,9 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 cancel_context = nullptr;
             }
             lws_context_destroy(ctx);
+#if ALPACA_LWS_TLS_IS_OPENSSL
+            OPENSSL_thread_stop();
+#endif
             finishService();
             return;
         }
@@ -798,32 +860,66 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             }
         }
 
+        setState(ConnectionState::Disconnecting);
         {
             const std::lock_guard<std::mutex> lock(cancel_mutex);
             cancel_context = nullptr;
         }
         active_wsi = nullptr;
         lws_context_destroy(ctx);
+#if ALPACA_LWS_TLS_IS_OPENSSL
+        OPENSSL_thread_stop();
+#endif
         finishService();
     }
 
     void finishService() {
+        struct FinishGuard {
+            Impl& self;
+            ~FinishGuard() noexcept {
+                const std::lock_guard<std::mutex> lock(self.mutex);
+                self.running = false;
+                self.service_tid = std::thread::id{};
+                self.cv.notify_all();
+            }
+        };
+        const FinishGuard guard{*this};
         settleConnect(Status(1, "WebSocket service exited before connection"));
         std::function<void(ConnectionState)> cb;
         bool state_changed = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            running = false;
-            service_tid = std::thread::id{};
+            cleanseTxQueueLocked();
             if (state != ConnectionState::Disconnected) {
                 state = ConnectionState::Disconnected;
                 cb = state_cb;
                 state_changed = true;
             }
-            cv.notify_all();
         }
         if (state_changed && cb) {
             cb(ConnectionState::Disconnected);
+        }
+    }
+
+    static void stopImpl(const std::shared_ptr<Impl>& shared) {
+        if (!shared) {
+            return;
+        }
+        bool on_service_thread = false;
+        {
+            const std::lock_guard<std::mutex> lock(shared->mutex);
+            shared->stop_requested = true;
+            on_service_thread = (std::this_thread::get_id() == shared->service_tid);
+        }
+        shared->cancelService();
+
+        if (on_service_thread) {
+            return;
+        }
+
+        const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+        if (shared->service_thread.joinable()) {
+            shared->service_thread.join();
         }
     }
 
@@ -927,26 +1023,29 @@ void Client::onError(std::function<void(const Status&)> callback) {
 }
 
 Status Client::start() {
-    if (!impl_) {
+    std::shared_ptr<Impl> shared = impl_;
+    if (!shared) {
         return {1, "WebSocket client was moved from"};
     }
 
-    const std::string target_url = !impl_->config.url.empty() ? impl_->config.url
-                                                              : (impl_->config.mode == StreamMode::TradingUpdates
-                                                                     ? impl_->env.getTradingStreamURL()
-                                                                     : impl_->env.getDataStreamURL());
+    const std::string target_url = !shared->config.url.empty() ? shared->config.url
+                                                               : (shared->config.mode == StreamMode::TradingUpdates
+                                                                      ? shared->env.getTradingStreamURL()
+                                                                      : shared->env.getDataStreamURL());
 
     Expected<ParsedWebSocketUrl> parsed = parseWebSocketUrl(target_url);
     if (!parsed.has_value()) {
         return parsed.error();
     }
 
-    std::shared_ptr<Impl> shared = impl_;
-    std::function<void(ConnectionState)> connecting_cb;
     {
         const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
         if (shared->service_thread.joinable()) {
-            const bool still_running = isRunning();
+            bool still_running = false;
+            {
+                const std::lock_guard<std::mutex> lock(shared->mutex);
+                still_running = shared->running;
+            }
             if (still_running) {
                 return {1, "WebSocket client is already running"};
             }
@@ -958,19 +1057,12 @@ Status Client::start() {
             shared->stop_requested = false;
             shared->connect_settled = false;
             shared->connect_status = Status();
-            shared->tx_queue.clear();
+            shared->cleanseTxQueueLocked();
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
-            if (shared->state != ConnectionState::Connecting) {
-                shared->state = ConnectionState::Connecting;
-                connecting_cb = shared->state_cb;
-            }
             shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
             shared->service_tid = shared->service_thread.get_id();
         }
-    }
-    if (connecting_cb) {
-        connecting_cb(ConnectionState::Connecting);
     }
 
     const std::chrono::seconds timeout = shared->config.connect_timeout > std::chrono::seconds::zero()
@@ -989,41 +1081,13 @@ Status Client::start() {
         }
     }
     if (timed_out || !result.ok()) {
-        stop();
+        Impl::stopImpl(shared);
     }
     return result;
 }
 
 void Client::stop() {
-    if (!impl_) {
-        return;
-    }
-    std::shared_ptr<Impl> shared = impl_;
-    bool on_service_thread = false;
-    std::function<void(ConnectionState)> disconnecting_cb;
-    {
-        const std::lock_guard<std::mutex> lock(shared->mutex);
-        shared->stop_requested = true;
-        on_service_thread = (std::this_thread::get_id() == shared->service_tid);
-        if (shared->running && shared->state != ConnectionState::Disconnecting &&
-            shared->state != ConnectionState::Disconnected) {
-            shared->state = ConnectionState::Disconnecting;
-            disconnecting_cb = shared->state_cb;
-        }
-    }
-    if (disconnecting_cb) {
-        disconnecting_cb(ConnectionState::Disconnecting);
-    }
-    shared->cancelService();
-
-    if (on_service_thread) {
-        return;
-    }
-
-    const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
-    if (shared->service_thread.joinable()) {
-        shared->service_thread.join();
-    }
+    Impl::stopImpl(impl_);
 }
 
 void Client::wait() {

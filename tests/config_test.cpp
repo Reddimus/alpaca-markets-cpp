@@ -2,7 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <limits>
+#include <utility>
 
 using namespace alpaca::markets;
 
@@ -160,4 +162,63 @@ TEST(EnvironmentConfigTest, CredentialsResetAndDestructionAreMemorySafe) {
     env.setCredentials("key-2", "secret-2-material");
     EXPECT_EQ(env.getAPIKeyID(), "key-2");
     EXPECT_EQ(env.getAPISecretKey(), "secret-2-material");
+
+    Environment copy_target;
+    copy_target.setCredentials("old-key", "old-secret-material");
+    copy_target = env;
+    EXPECT_EQ(copy_target.getAPIKeyID(), "key-2");
+    EXPECT_EQ(copy_target.getAPISecretKey(), "secret-2-material");
+
+    Environment move_target;
+    move_target.setCredentials("stale-key", "stale-secret-material");
+    move_target = std::move(copy_target);
+    EXPECT_EQ(move_target.getAPIKeyID(), "key-2");
+    EXPECT_EQ(move_target.getAPISecretKey(), "secret-2-material");
+}
+
+TEST(EnvironmentConfigTest, SetTradingBaseURLUpdatesDerivedStreamUrlUnlessExplicit) {
+    Environment env;
+    env.setCredentials("k", "s");
+    EXPECT_EQ(env.getTradingStreamURL(), "wss://paper-api.alpaca.markets/stream");
+
+    env.setTradingBaseURL(kTradingBaseURLLive);
+    EXPECT_EQ(env.getTradingBaseURL(), "https://api.alpaca.markets");
+    EXPECT_EQ(env.getTradingStreamURL(), "wss://api.alpaca.markets/stream");
+
+    env.setTradingStreamURL("wss://custom-stream.example/ws");
+    env.setTradingBaseURL(kTradingBaseURLPaper);
+    EXPECT_EQ(env.getTradingStreamURL(), "wss://custom-stream.example/ws");
+}
+
+TEST(EnvironmentConfigTest, EmptyEnvironmentVariablesAreTreatedAsUnset) {
+    struct ScopedVar {
+        const char* name;
+        explicit ScopedVar(const char* n, const char* v) : name(n) {
+#if defined(_WIN32)
+            (void)_putenv_s(name, v);
+#else
+            (void)setenv(name, v, 1);
+#endif
+        }
+        ~ScopedVar() {
+#if defined(_WIN32)
+            (void)_putenv_s(name, "");
+#else
+            (void)unsetenv(name);
+#endif
+        }
+    };
+
+    const ScopedVar empty_primary_key("ALPACA_MARKETS_KEY_ID", "");
+    const ScopedVar empty_primary_sec("ALPACA_MARKETS_SECRET_KEY", "");
+    const ScopedVar empty_primary_url("ALPACA_MARKETS_TRADING_URL", "");
+    const ScopedVar fallback_key("EMPTY_TEST_KEY", "fb-key");
+    const ScopedVar fallback_sec("EMPTY_TEST_SEC", "fb-sec");
+    const ScopedVar empty_custom_url("EMPTY_TEST_URL", "");
+
+    Environment env("EMPTY_TEST_KEY", "EMPTY_TEST_SEC", "EMPTY_TEST_URL");
+    ASSERT_TRUE(env.parse().ok());
+    EXPECT_EQ(env.getAPIKeyID(), "fb-key");
+    EXPECT_EQ(env.getAPISecretKey(), "fb-sec");
+    EXPECT_EQ(env.getTradingBaseURL(), kTradingBaseURLPaper);
 }

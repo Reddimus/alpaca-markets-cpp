@@ -1,8 +1,8 @@
 class AlpacaMarketsCpp < Formula
   desc "C++23 SDK and read-only CLI for Alpaca Trading v2, Market Data v2, and WebSockets"
   homepage "https://github.com/Reddimus/alpaca-markets-cpp"
-  url "https://github.com/Reddimus/alpaca-markets-cpp/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "9da2f85b59584448a6ad85d72885aa5d487f3ff29172d8956834d0555302a38b"
+  url "https://github.com/Reddimus/alpaca-markets-cpp/archive/refs/tags/v0.3.1.tar.gz"
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
 
   depends_on "cmake" => :build
@@ -40,7 +40,7 @@ class AlpacaMarketsCpp < Formula
   end
 
   test do
-    assert_match "alpaca-cli 0.3.0", shell_output("#{bin}/alpaca-cli --version")
+    assert_match "alpaca-cli 0.3.1", shell_output("#{bin}/alpaca-cli --version")
     assert_match "PA3DEMO8901", shell_output("#{bin}/alpaca-cli --sample")
   end
 end

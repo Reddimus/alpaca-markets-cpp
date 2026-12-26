@@ -133,7 +133,7 @@ include(FetchContent)
 FetchContent_Declare(
     alpaca_cpp
     GIT_REPOSITORY https://github.com/Reddimus/alpaca-markets-cpp.git
-    GIT_TAG v0.3.0
+    GIT_TAG v0.3.1
 )
 FetchContent_MakeAvailable(alpaca_cpp)
 target_link_libraries(your_target PRIVATE alpaca::markets)
@@ -143,15 +143,15 @@ Tests, examples, CLI, benchmarks, and fuzzers default to `OFF` when embedded.
 
 ### Installed package (`find_package`), vcpkg, and Homebrew
 
-- **Installed CMake package:** `cmake --install build --prefix /your/prefix`, then `find_package(alpaca_markets 0.3.0 CONFIG REQUIRED)` and link `alpaca::markets`.
+- **Installed CMake package:** `cmake --install build --prefix /your/prefix`, then `find_package(alpaca_markets 0.3.1 CONFIG REQUIRED)` and link `alpaca::markets`.
 - **vcpkg overlay port:** `ports/alpaca-markets-cpp/` and `versions/` provide static-library vcpkg registry scaffolding alongside root `vcpkg.json`.
 - **Homebrew formula:** `Formula/alpaca-markets-cpp.rb` installs both the SDK and `alpaca-cli`.
 
 ## Build, test, and verification commands
 
 ```sh
-# Ubuntu 24.04
-sudo apt install build-essential cmake ninja-build pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev clang-format-18
+# Ubuntu 24.04 (install CMake 3.31+ from Kitware's APT repo or official binaries; Ubuntu's default apt cmake is 3.28)
+sudo apt install build-essential ninja-build pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev clang-format-18
 # macOS
 brew install cmake ninja pkg-config openssl@3 zlib brotli libwebsockets
 

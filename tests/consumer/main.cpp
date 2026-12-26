@@ -1,7 +1,7 @@
 #include <alpaca/markets/markets.hpp>
 
 int main() {
-    if (alpaca::markets::version() != "0.3.0") {
+    if (alpaca::markets::version() != "0.3.1") {
         return 1;
     }
     alpaca::markets::Trade trade;

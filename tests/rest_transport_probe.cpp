@@ -94,5 +94,20 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (mode == "reused_timeout") {
+        if (!client.v2().getClock().has_value()) {
+            return 1;
+        }
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        const bool ok = client.v2().getAccount().has_value();
+        return !ok && std::chrono::steady_clock::now() - start < std::chrono::seconds{3} ? 0 : 1;
+    }
+    if (mode == "stale_keepalive") {
+        if (!client.v2().getClock().has_value()) {
+            return 1;
+        }
+        const alpaca::markets::Expected<alpaca::markets::Account> acct = client.v2().getAccount();
+        return acct.has_value() && acct->id == "acct-1" ? 0 : 1;
+    }
     return 2;
 }

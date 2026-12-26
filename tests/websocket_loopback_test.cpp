@@ -6,12 +6,14 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -37,13 +39,62 @@ struct X509NameDeleter {
 struct BioDeleter {
     void operator()(BIO* ptr) const noexcept { BIO_free(ptr); }
 };
+struct X509ExtDeleter {
+    void operator()(X509_EXTENSION* ptr) const noexcept { X509_EXTENSION_free(ptr); }
+};
+
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const char* name, const std::string& value) : name_(name) {
+#if defined(_WIN32)
+        char* raw = nullptr;
+        std::size_t len = 0;
+        if (_dupenv_s(&raw, &len, name_) == 0 && raw != nullptr) {
+            had_previous_ = true;
+            previous_ = raw;
+            std::free(raw);
+        }
+        (void)_putenv_s(name_, value.c_str());
+#else
+        if (const char* prev = std::getenv(name_); prev != nullptr) {
+            had_previous_ = true;
+            previous_ = prev;
+        }
+        (void)setenv(name_, value.c_str(), 1);
+#endif
+    }
+
+    ~ScopedEnvVar() {
+#if defined(_WIN32)
+        (void)_putenv_s(name_, had_previous_ ? previous_.c_str() : "");
+#else
+        if (had_previous_) {
+            (void)setenv(name_, previous_.c_str(), 1);
+        } else {
+            (void)unsetenv(name_);
+        }
+#endif
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    const char* name_;
+    bool had_previous_ = false;
+    std::string previous_;
+};
 
 class LoopbackWsServer {
 public:
     using OnMessage = std::function<std::vector<std::string>(const std::string& incoming)>;
 
-    LoopbackWsServer(std::vector<std::string> on_connect_frames, OnMessage on_message, bool use_tls = false)
-        : on_connect_(std::move(on_connect_frames)), on_message_(std::move(on_message)), use_tls_(use_tls) {
+    LoopbackWsServer(std::vector<std::string> on_connect_frames, OnMessage on_message, bool use_tls = false,
+                     std::string san_value = "IP:127.0.0.1,DNS:localhost")
+        : on_connect_(std::move(on_connect_frames)),
+          on_message_(std::move(on_message)),
+          use_tls_(use_tls),
+          san_value_(std::move(san_value)) {
         protocols_[0] = lws_protocols{"test-ws", &LoopbackWsServer::callback, 0, 65536, 0, nullptr, 0};
         protocols_[1] = lws_protocols{nullptr, nullptr, 0, 0, 0, nullptr, 0};
 
@@ -61,7 +112,8 @@ public:
         vhost_info.protocols = protocols_.data();
         vhost_info.user = this;
         if (use_tls_) {
-            createSelfSignedCert();
+            createCaAndLeafCert();
+            vhost_info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
             vhost_info.ssl_cert_filepath = cert_path_.c_str();
             vhost_info.ssl_private_key_filepath = key_path_.c_str();
         }
@@ -97,6 +149,8 @@ public:
     [[nodiscard]] std::string url(const std::string& path = "/stream") const {
         return std::string(use_tls_ ? "wss://127.0.0.1:" : "ws://127.0.0.1:") + std::to_string(port_) + path;
     }
+
+    [[nodiscard]] std::string caPath() const { return ca_path_; }
 
     [[nodiscard]] std::vector<std::string> receivedMessages() const {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -175,44 +229,86 @@ private:
         }
     }
 
-    void createSelfSignedCert() {
+    static void addExt(X509* issuer, X509* subject, int nid, const char* value) {
+        X509V3_CTX v3ctx{};
+        X509V3_set_ctx_nodb(&v3ctx);
+        X509V3_set_ctx(&v3ctx, issuer, subject, nullptr, nullptr, 0);
+        const std::unique_ptr<X509_EXTENSION, X509ExtDeleter> ext(
+            X509V3_EXT_conf_nid(nullptr, &v3ctx, nid, const_cast<char*>(value)));
+        ASSERT_NE(ext, nullptr);
+        ASSERT_EQ(X509_add_ext(subject, ext.get(), -1), 1);
+    }
+
+    void createCaAndLeafCert() {
         const std::filesystem::path base = std::filesystem::temp_directory_path();
         temp_dir_ =
             base / ("alpaca-ws-tls-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(temp_dir_);
+        ca_path_ = (temp_dir_ / "ca.pem").string();
         cert_path_ = (temp_dir_ / "cert.pem").string();
         key_path_ = (temp_dir_ / "key.pem").string();
 
-        const std::unique_ptr<EVP_PKEY, PkeyDeleter> pkey(EVP_EC_gen("P-256"));
-        ASSERT_NE(pkey, nullptr);
-        const std::unique_ptr<X509, X509Deleter> x509(X509_new());
-        ASSERT_NE(x509, nullptr);
-        ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1L);
-        X509_gmtime_adj(X509_getm_notBefore(x509.get()), 0L);
-        X509_gmtime_adj(X509_getm_notAfter(x509.get()), 3600L);
-        ASSERT_EQ(X509_set_pubkey(x509.get(), pkey.get()), 1);
-        const std::unique_ptr<X509_NAME, X509NameDeleter> name(X509_NAME_new());
-        ASSERT_NE(name, nullptr);
-        ASSERT_EQ(X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
-                                             reinterpret_cast<const unsigned char*>("127.0.0.1"), -1, -1, 0),
+        const std::unique_ptr<EVP_PKEY, PkeyDeleter> ca_key(EVP_EC_gen("P-256"));
+        ASSERT_NE(ca_key, nullptr);
+        const std::unique_ptr<X509, X509Deleter> ca_cert(X509_new());
+        ASSERT_NE(ca_cert, nullptr);
+        ASSERT_EQ(X509_set_version(ca_cert.get(), 2L), 1);
+        ASN1_INTEGER_set(X509_get_serialNumber(ca_cert.get()), 1L);
+        X509_gmtime_adj(X509_getm_notBefore(ca_cert.get()), -60L);
+        X509_gmtime_adj(X509_getm_notAfter(ca_cert.get()), 3600L);
+        ASSERT_EQ(X509_set_pubkey(ca_cert.get(), ca_key.get()), 1);
+        const std::unique_ptr<X509_NAME, X509NameDeleter> ca_name(X509_NAME_new());
+        ASSERT_NE(ca_name, nullptr);
+        ASSERT_EQ(X509_NAME_add_entry_by_txt(ca_name.get(), "CN", MBSTRING_ASC,
+                                             reinterpret_cast<const unsigned char*>("AlpacaLoopbackTestCA"), -1, -1, 0),
                   1);
-        ASSERT_EQ(X509_set_subject_name(x509.get(), name.get()), 1);
-        ASSERT_EQ(X509_set_issuer_name(x509.get(), name.get()), 1);
-        ASSERT_GT(X509_sign(x509.get(), pkey.get(), EVP_sha256()), 0);
+        ASSERT_EQ(X509_set_subject_name(ca_cert.get(), ca_name.get()), 1);
+        ASSERT_EQ(X509_set_issuer_name(ca_cert.get(), ca_name.get()), 1);
+        addExt(ca_cert.get(), ca_cert.get(), NID_basic_constraints, "critical,CA:TRUE");
+        addExt(ca_cert.get(), ca_cert.get(), NID_key_usage, "critical,keyCertSign,cRLSign");
+        ASSERT_GT(X509_sign(ca_cert.get(), ca_key.get(), EVP_sha256()), 0);
+
+        const std::unique_ptr<EVP_PKEY, PkeyDeleter> leaf_key(EVP_EC_gen("P-256"));
+        ASSERT_NE(leaf_key, nullptr);
+        const std::unique_ptr<X509, X509Deleter> leaf_cert(X509_new());
+        ASSERT_NE(leaf_cert, nullptr);
+        ASSERT_EQ(X509_set_version(leaf_cert.get(), 2L), 1);
+        ASN1_INTEGER_set(X509_get_serialNumber(leaf_cert.get()), 2L);
+        X509_gmtime_adj(X509_getm_notBefore(leaf_cert.get()), -60L);
+        X509_gmtime_adj(X509_getm_notAfter(leaf_cert.get()), 3600L);
+        ASSERT_EQ(X509_set_pubkey(leaf_cert.get(), leaf_key.get()), 1);
+        const std::unique_ptr<X509_NAME, X509NameDeleter> leaf_name(X509_NAME_new());
+        ASSERT_NE(leaf_name, nullptr);
+        ASSERT_EQ(X509_NAME_add_entry_by_txt(leaf_name.get(), "CN", MBSTRING_ASC,
+                                             reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0),
+                  1);
+        ASSERT_EQ(X509_set_subject_name(leaf_cert.get(), leaf_name.get()), 1);
+        ASSERT_EQ(X509_set_issuer_name(leaf_cert.get(), ca_name.get()), 1);
+        addExt(ca_cert.get(), leaf_cert.get(), NID_basic_constraints, "critical,CA:FALSE");
+        addExt(ca_cert.get(), leaf_cert.get(), NID_key_usage, "critical,digitalSignature");
+        addExt(ca_cert.get(), leaf_cert.get(), NID_ext_key_usage, "serverAuth");
+        addExt(ca_cert.get(), leaf_cert.get(), NID_subject_alt_name, san_value_.c_str());
+        ASSERT_GT(X509_sign(leaf_cert.get(), ca_key.get(), EVP_sha256()), 0);
+
+        const std::unique_ptr<BIO, BioDeleter> ca_bio(BIO_new_file(ca_path_.c_str(), "wb"));
+        ASSERT_NE(ca_bio, nullptr);
+        ASSERT_EQ(PEM_write_bio_X509(ca_bio.get(), ca_cert.get()), 1);
 
         const std::unique_ptr<BIO, BioDeleter> cert_bio(BIO_new_file(cert_path_.c_str(), "wb"));
         ASSERT_NE(cert_bio, nullptr);
-        ASSERT_EQ(PEM_write_bio_X509(cert_bio.get(), x509.get()), 1);
+        ASSERT_EQ(PEM_write_bio_X509(cert_bio.get(), leaf_cert.get()), 1);
 
         const std::unique_ptr<BIO, BioDeleter> key_bio(BIO_new_file(key_path_.c_str(), "wb"));
         ASSERT_NE(key_bio, nullptr);
-        ASSERT_EQ(PEM_write_bio_PrivateKey(key_bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr), 1);
+        ASSERT_EQ(PEM_write_bio_PrivateKey(key_bio.get(), leaf_key.get(), nullptr, nullptr, 0, nullptr, nullptr), 1);
     }
 
     std::vector<std::string> on_connect_;
     OnMessage on_message_;
     bool use_tls_ = false;
+    std::string san_value_;
     std::filesystem::path temp_dir_;
+    std::string ca_path_;
     std::string cert_path_;
     std::string key_path_;
     std::array<lws_protocols, 2> protocols_{};
@@ -499,8 +595,254 @@ TEST(WebSocketLoopbackTest, TlsLoopbackRejectsUntrustedSelfSignedCertificate) {
 
     const Status status = client.start();
     EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.getMessage().find("wrong version number"), std::string::npos) << status.getMessage();
     EXPECT_FALSE(client.isRunning());
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
+TEST(WebSocketLoopbackTest, TlsLoopbackAcceptsTrustedCaCertificateAndReceivesFrames) {
+    LoopbackWsServer server({R"([{"T":"success","msg":"connected"}])"}, nullptr, true, "IP:127.0.0.1,DNS:localhost");
+    const ScopedEnvVar trust_ca("SSL_CERT_FILE", server.caPath());
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.mode = StreamMode::MarketData;
+    cfg.url = server.url("/v2/iex");
+    cfg.auto_authenticate = false;
+    cfg.connect_timeout = std::chrono::seconds{5};
+
+    Client client(env, cfg);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool got_connected = false;
+    client.onDataMessage([&](const DataMessage& msg) {
+        if (msg.type == DataMessageType::Success && msg.message == "connected") {
+            const std::lock_guard<std::mutex> lock(mu);
+            got_connected = true;
+            cv.notify_all();
+        }
+    });
+
+    const Status status = client.start();
+    ASSERT_TRUE(status.ok()) << status.getMessage();
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{5}, [&]() { return got_connected; }));
+    }
+    client.stop();
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
+TEST(WebSocketLoopbackTest, TlsLoopbackRejectsHostnameMismatchUnderTrustedCa) {
+    LoopbackWsServer server({}, nullptr, true, "DNS:wrong.example.com");
+    const ScopedEnvVar trust_ca("SSL_CERT_FILE", server.caPath());
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.url = server.url("/stream");
+    cfg.connect_timeout = std::chrono::seconds{5};
+    Client client(env, cfg);
+
+    const Status status = client.start();
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.getMessage().find("wrong version number"), std::string::npos) << status.getMessage();
+    EXPECT_FALSE(client.isRunning());
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
+TEST(WebSocketLoopbackTest, StateChangeCallbacksAreStrictlyOrderedAndSingleThreaded) {
+    LoopbackWsServer server({R"([{"T":"success","msg":"connected"}])"},
+                            [](const std::string& incoming) -> std::vector<std::string> {
+                                if (incoming.find(R"("action":"auth")") != std::string::npos) {
+                                    return {R"([{"T":"success","msg":"authenticated"}])"};
+                                }
+                                return {};
+                            });
+
+    Environment env;
+    env.setCredentials("data-key", "data-secret");
+    StreamConfig cfg;
+    cfg.mode = StreamMode::MarketData;
+    cfg.url = server.url("/v2/iex");
+    Client client(env, cfg);
+
+    // Intentionally unsynchronized vector: TSan will flag any concurrent state callback invocation.
+    std::vector<ConnectionState> observed_states;
+    std::mutex auth_mu;
+    std::condition_variable auth_cv;
+    bool authenticated = false;
+
+    client.onStateChange([&](ConnectionState st) {
+        observed_states.push_back(st);
+        if (st == ConnectionState::Authenticated) {
+            const std::lock_guard<std::mutex> lock(auth_mu);
+            authenticated = true;
+            auth_cv.notify_all();
+        }
+    });
+
+    ASSERT_TRUE(client.start().ok());
+    {
+        std::unique_lock<std::mutex> lock(auth_mu);
+        ASSERT_TRUE(auth_cv.wait_for(lock, std::chrono::seconds{5}, [&]() { return authenticated; }));
+    }
+    client.stop();
+
+    const std::vector<ConnectionState> expected{
+        ConnectionState::Connecting,    ConnectionState::Connected,    ConnectionState::Authenticated,
+        ConnectionState::Disconnecting, ConnectionState::Disconnected,
+    };
+    EXPECT_EQ(observed_states, expected);
+}
+
+TEST(WebSocketLoopbackTest, StopInsideDataMessageStopsRemainingBatchDispatch) {
+    const std::string batch_frame = R"([{"T":"t","S":"AAPL","i":1,"p":100.0,"s":1,"t":"2026-01-01T14:30:00Z"},)"
+                                    R"({"T":"t","S":"MSFT","i":2,"p":200.0,"s":1,"t":"2026-01-01T14:30:01Z"},)"
+                                    R"({"T":"t","S":"NVDA","i":3,"p":300.0,"s":1,"t":"2026-01-01T14:30:02Z"}])";
+    LoopbackWsServer server({batch_frame}, nullptr);
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.mode = StreamMode::MarketData;
+    cfg.url = server.url("/v2/iex");
+    cfg.auto_authenticate = false;
+    Client client(env, cfg);
+
+    int delivered = 0;
+    client.onDataMessage([&](const DataMessage&) {
+        ++delivered;
+        client.stop();
+    });
+
+    ASSERT_TRUE(client.start().ok());
+    client.wait();
+    EXPECT_EQ(delivered, 1);
+}
+
+TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
+    LoopbackWsServer server({}, [](const std::string&) -> std::vector<std::string> {
+        return {R"({"stream":"trade_updates","data":{"event":"fill"}})"};
+    });
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.mode = StreamMode::TradingUpdates;
+    cfg.url = server.url("/stream");
+    cfg.auto_authenticate = false;
+
+    struct SharedState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool ready_to_destroy = false;
+        bool destroyed_in_callback = false;
+        bool disconnected = false;
+        bool impl_destroyed = false;
+        std::unique_ptr<Client> client;
+    };
+    struct ImplDestroyedSentinel {
+        explicit ImplDestroyedSentinel(std::shared_ptr<SharedState> s) : state(std::move(s)) {}
+        ImplDestroyedSentinel(const ImplDestroyedSentinel&) = delete;
+        ImplDestroyedSentinel& operator=(const ImplDestroyedSentinel&) = delete;
+        ~ImplDestroyedSentinel() {
+            const std::lock_guard<std::mutex> lock(state->mu);
+            state->impl_destroyed = true;
+            state->cv.notify_all();
+        }
+        std::shared_ptr<SharedState> state;
+    };
+    std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
+    std::shared_ptr<ImplDestroyedSentinel> sentinel = std::make_shared<ImplDestroyedSentinel>(state);
+    state->client = std::make_unique<Client>(env, cfg);
+
+    state->client->onRawMessage([state](std::string_view) {
+        std::unique_ptr<Client> to_destroy;
+        {
+            std::unique_lock<std::mutex> lock(state->mu);
+            state->cv.wait(lock, [&]() { return state->ready_to_destroy; });
+            EXPECT_FALSE(state->impl_destroyed);
+            to_destroy = std::move(state->client);
+            state->destroyed_in_callback = true;
+        }
+        to_destroy.reset();
+        state->cv.notify_all();
+    });
+    state->client->onStateChange([state, sentinel = std::move(sentinel)](ConnectionState st) {
+        if (st == ConnectionState::Disconnected) {
+            const std::lock_guard<std::mutex> lock(state->mu);
+            state->disconnected = true;
+            state->cv.notify_all();
+        }
+    });
+
+    ASSERT_TRUE(state->client->start().ok());
+    ASSERT_TRUE(state->client->sendText("trigger").ok());
+    {
+        const std::lock_guard<std::mutex> lock(state->mu);
+        state->ready_to_destroy = true;
+    }
+    state->cv.notify_all();
+
+    {
+        std::unique_lock<std::mutex> lock(state->mu);
+        ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() {
+            return state->destroyed_in_callback && state->disconnected && state->impl_destroyed;
+        }));
+        EXPECT_EQ(state->client, nullptr);
+    }
+}
+
+TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {
+    LoopbackWsServer server({}, nullptr);
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.url = server.url("/stream");
+    cfg.auto_authenticate = false;
+    Client client(env, cfg);
+
+    bool stopped_on_disconnect = false;
+    client.onStateChange([&](ConnectionState st) {
+        if (st == ConnectionState::Disconnected) {
+            stopped_on_disconnect = true;
+            client.stop();
+        }
+    });
+
+    ASSERT_TRUE(client.start().ok());
+    client.stop();
+    EXPECT_TRUE(stopped_on_disconnect);
+    EXPECT_FALSE(client.isRunning());
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
+TEST(WebSocketLoopbackTest, DestroyingClientInsideConnectingCallbackDoesNotUseAfterFree) {
+    LoopbackWsServer server({}, nullptr);
+
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.url = server.url("/stream");
+    cfg.auto_authenticate = false;
+
+    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
+    bool destroyed_in_connecting = false;
+    client->onStateChange([&](ConnectionState st) {
+        if (st == ConnectionState::Connecting) {
+            destroyed_in_connecting = true;
+            client.reset();
+        }
+    });
+
+    Client* raw_client = client.get();
+    const Status status = raw_client->start();
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(destroyed_in_connecting);
+    EXPECT_EQ(client, nullptr);
 }
 
 }  // namespace

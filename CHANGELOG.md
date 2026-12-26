@@ -6,6 +6,28 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+
+- **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
+  - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
+  - Safely detach `service_thread` in `~Impl()` if a `stream::Client` is destroyed from inside one of its own callbacks instead of triggering `std::terminate()`.
+  - Stop dispatching remaining messages in a multi-event Market Data JSON frame when a callback calls `stop()`.
+  - Zeroize outbound WebSocket frame buffers and queued payloads with `OPENSSL_cleanse`, and reject empty port delimiters (`wss://host:/path`) in `parseWebSocketUrl()`.
+  - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
+- **REST keep-alive retry bounds & path parameter validation (`Client`):**
+  - Restrict pooled keep-alive transparent reconnects on `GET` to stale-socket transport errors on attempt 0, preventing reused connections from doubling read timeouts, retrying oversized payloads or TLS verification errors, or exceeding `max_retries`.
+  - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
+- **Environment configuration & secret zeroization (`Environment`):**
+  - Update auto-derived `trading_stream_url_` when `setTradingBaseURL()` changes the REST host unless `setTradingStreamURL()` or a stream environment variable explicitly configured it.
+  - Treat empty POSIX environment variables (`""`) as unset so `APCA_*` fallbacks and the Paper Trading default URL apply consistently with Windows.
+  - Cleanse overwritten `api_secret_key_` buffers with `OPENSSL_cleanse` in `Environment` copy-assignment and move-assignment operators.
+- **Read-only CLI argument handling (`alpaca-cli`):**
+  - Reject missing, empty, or flag-like symbols after `--quote` (for example `--quote --json` or `--quote ""`) and reject conflicting `--status --quote` combinations with exit code `2`; print focused sample quote output for `--sample --quote SYM`.
+- **Documentation (`README.md`):**
+  - Clarify that Ubuntu 24.04 requires CMake 3.31+ beyond the distro's default `apt` CMake 3.28 package.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
@@ -81,7 +103,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Initial pre-release C++ client library for Alpaca Trading API and Market Data API with 40+ REST endpoints, data models, and unit tests.
 
-[Unreleased]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.0.2...v0.1.0

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the module layout, dependency boundaries, performance design, and concurrency invariants of **alpaca-markets-cpp** `v0.3.0`.
+This document describes the module layout, dependency boundaries, performance design, and concurrency invariants of **alpaca-markets-cpp** `v0.3.1`.
 
 ## Module boundaries
 
