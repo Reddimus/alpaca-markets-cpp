@@ -46,6 +46,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }).encode()
             self.reply(200, body, keep_alive=True)
             return
+        elif self.mode == "reused_timeout":
+            assert self.path in ("/v2/clock", "/v2/account"), self.path
+            if self.path == "/v2/clock":
+                self.reply(200, b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}', keep_alive=True)
+                return
+            time.sleep(2)
+            self.close_connection = True
+            return
+        elif self.mode in ("no_retries", "reconnect_budget", "retry_then_stale", "cold_retry_then_stale"):
+            cold = self.mode == "cold_retry_then_stale"
+            if not cold and self.attempts == 1:
+                assert self.path == "/v2/clock", self.path
+                self.reply(200, b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}', keep_alive=True)
+                return
+            assert self.path == "/v2/account", self.path
+            retry_first = self.mode in ("retry_then_stale", "cold_retry_then_stale")
+            account_attempt = self.attempts if cold else self.attempts - 1
+            if retry_first and account_attempt == 1:
+                self.reply(503, keep_alive=True)
+                return
+            if account_attempt == (2 if retry_first else 1):
+                # Close the pooled connection after reading the next GET.
+                self.close_connection = True
+                return
+            if retry_first:
+                self.reply(200, b'{"id":"acct-1","status":"ACTIVE"}')
+            else:
+                self.reply(503)
+            return
+        elif self.mode == "stale_keepalive":
+            assert self.path in ("/v2/clock", "/v2/account"), self.path
+            if self.path == "/v2/clock":
+                # Claim keep-alive in response headers, then close the socket immediately so the
+                # next pooled request sees a stale keep-alive socket and reconnects transparently.
+                self.send_response(200)
+                body = b'{"is_open":true,"timestamp":"2026-01-01T10:00:00Z"}'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.reply(200, b'{"id":"acct-1","status":"ACTIVE"}', keep_alive=True)
+            return
         elif self.mode == "non_object_json":
             self.reply(200, b"[]", keep_alive=True)
             return
@@ -53,6 +99,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert self.path == "/v2/account", self.path
         if self.mode == "timeout":
             time.sleep(2)
+            # The client has timed out. Writing now can raise WSAECONNABORTED.
+            self.close_connection = True
+            return
         if self.mode == "retry" and self.attempts == 1:
             status = 429
             extra_headers = {"Retry-After": "0"}
@@ -140,7 +189,12 @@ environment.update(
     ALPACA_MARKETS_STREAM_URL="ws://127.0.0.1/unused",
 )
 try:
-    for mode, expected in [("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6), ("order_and_v2", 3), ("non_object_json", 5)]:
+    for mode, expected in [
+        ("retry", 3), ("write", 1), ("timeout", 1), ("query", 3), ("keepalive", 6),
+        ("order_and_v2", 3), ("non_object_json", 5), ("reused_timeout", 2),
+        ("stale_keepalive", 2), ("no_retries", 2), ("reconnect_budget", 3), ("retry_then_stale", 4),
+        ("cold_retry_then_stale", 3),
+    ]:
         Handler.mode, Handler.attempts, Handler.posted_bodies = mode, 0, []
         server.accepted_connections = 0
         subprocess.run([sys.argv[1], mode], env=environment, check=True, timeout=8)

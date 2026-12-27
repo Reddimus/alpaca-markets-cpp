@@ -12,9 +12,9 @@
 /// Minor semantic version number.
 #define ALPACA_MARKETS_VERSION_MINOR 3
 /// Patch semantic version number.
-#define ALPACA_MARKETS_VERSION_PATCH 0
+#define ALPACA_MARKETS_VERSION_PATCH 1
 /// Semantic version string.
-#define ALPACA_MARKETS_VERSION "0.3.0"
+#define ALPACA_MARKETS_VERSION "0.3.1"
 
 namespace alpaca::markets {
 

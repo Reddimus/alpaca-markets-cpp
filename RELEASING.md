@@ -53,9 +53,9 @@ spots do not accumulate across releases.
    ```
 
 2. Confirm `CMakeLists.txt` `PROJECT_VERSION`, `include/alpaca/markets/version.hpp`,
-   `vcpkg.json`, `ports/alpaca-markets-cpp/vcpkg.json`, `Formula/alpaca-markets-cpp.rb`,
-   and `docs/Doxyfile` match `X.Y.Z`, and confirm `CHANGELOG.md` contains a populated
-   `## [X.Y.Z]` section.
+   `vcpkg.json`, and `docs/Doxyfile` match `X.Y.Z`, and confirm `CHANGELOG.md`
+   contains a populated `## [X.Y.Z]` section. Keep stable install instructions,
+   Homebrew and the vcpkg registry pinned to the latest published archive.
 3. Merge the release preparation pull request to the default branch and confirm
    CI is green across Linux, macOS, and Windows.
 4. Create and push a signed `vX.Y.Z` tag:
@@ -65,9 +65,9 @@ spots do not accumulate across releases.
    git push origin vX.Y.Z
    ```
 
-5. Populate the published `vX.Y.Z` source tarball SHA-256/SHA-512 checksums in
-   `Formula/alpaca-markets-cpp.rb`, `ports/alpaca-markets-cpp/portfile.cmake`, and
-   `versions/a-/alpaca-markets-cpp.json` via a follow-up pull request. Merging to
+5. Update the stable install instructions, Homebrew formula and vcpkg port
+   to `vX.Y.Z` in a follow-up pull request. Compute SHA-256 and SHA-512 from the
+   published archive, then update the port tree and baseline in `versions/`. Merging to
    `main` (or running `gh workflow run docs.yml --ref main`) publishes the
    API reference to GitHub Pages.
 6. Verify `.github/workflows/release.yml` publishes the GitHub Release with the

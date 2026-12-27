@@ -6,6 +6,40 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+
+- **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
+  - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
+  - Defer joining workers retired from stream callbacks and reap exited workers non-blockingly using OS-level exit checks without a background thread, retaining each pool across teardown so shutdown cannot hit a destroyed pool; decouple `stop()` from lifecycle joining so a worker thread-local destructor calling `stop()` cannot deadlock, and preserve generation-scoped join ownership for active external `start()`, `stop()`, and `wait()` callers when a callback destroys or move-assigns the client.
+  - Emit startup connection errors (excluding handshake timeouts) before `start()` returns and deliver rejected trading authorization replies to `onTradingReply` before stopping.
+  - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
+  - Serialize shutdown with worker launch so a concurrent start cannot lose cancellation. Keep `wait()` and failed handshake cleanup tied to the original worker.
+  - Allow two stream callbacks to stop each other without waiting on each other's threads. Release pending callbacks before installing a replacement stream during move assignment.
+  - Skip further delivery of a frame after a callback stops the stream. Release replaced callbacks outside the client lock and cancel pending callbacks on destruction.
+  - Avoid waiting on another stream from a callback. Cap the initial handshake timeout at 65,535 seconds to prevent large durations from overflowing.
+  - Zeroize outbound WebSocket frame buffers and queued payloads with `OPENSSL_cleanse`, and reject empty port delimiters (`wss://host:/path`) in `parseWebSocketUrl()`.
+  - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
+- **REST keep-alive retry bounds & path parameter validation (`Client`):**
+  - Prevent automatic resubmission of a write when TLS closes without an HTTP response. Count a stale-connection retry against the configured GET retry limit, including `noRetries()`.
+  - Allow one reconnect for a stale socket within the GET retry budget, including a new connection reused after a 503. Read timeouts, oversized payloads and TLS verification failures do not trigger a reconnect.
+  - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
+  - Reject control characters (`\r`, `\n`, `\0`, C0 controls except `\t`, and `0x7F`) in `APCA-API-KEY-ID` and `APCA-API-SECRET-KEY` credentials before sending REST requests.
+- **Environment configuration & secret zeroization (`Environment`):**
+  - Update auto-derived `trading_stream_url_` when `setTradingBaseURL()` changes the REST host unless `setTradingStreamURL()` or a stream environment variable explicitly configured it.
+  - Treat empty POSIX environment variables (`""`) as unset so `APCA_*` fallbacks and the Paper Trading default URL apply consistently with Windows.
+  - Cleanse overwritten `api_secret_key_` buffers with `OPENSSL_cleanse` in `Environment` copy-assignment and move-assignment operators.
+- **Read-only CLI argument handling (`alpaca-cli`):**
+  - Reject missing, empty, or flag-like symbols after `--quote` (for example `--quote --json` or `--quote ""`) and reject conflicting `--status --quote` combinations with exit code `2`; print focused sample quote output for `--sample --quote SYM`.
+- **Documentation (`README.md`):**
+  - Clarify that Ubuntu 24.04 requires CMake 3.31+ beyond the distro's default `apt` CMake 3.28 package.
+
+### Documentation
+
+- Add separate build and test instructions for native Windows 11 x64 and
+  Ubuntu 24.04 or 26.04 on WSL 2 in `CONTRIBUTING.md`.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
@@ -81,7 +115,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Initial pre-release C++ client library for Alpaca Trading API and Market Data API with 40+ REST endpoints, data models, and unit tests.
 
-[Unreleased]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Reddimus/alpaca-markets-cpp/compare/v0.0.2...v0.1.0

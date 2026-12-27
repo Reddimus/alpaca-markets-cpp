@@ -226,12 +226,12 @@ public:
 
     /// Default copy constructor.
     Environment(const Environment&) = default;
-    /// Default copy assignment operator.
-    Environment& operator=(const Environment&) = default;
+    /// Copy assignment operator that cleanses replaced secret key material.
+    Environment& operator=(const Environment& other);
     /// Default move constructor.
     Environment(Environment&&) noexcept = default;
-    /// Default move assignment operator.
-    Environment& operator=(Environment&&) noexcept = default;
+    /// Move assignment operator that cleanses replaced secret key material.
+    Environment& operator=(Environment&& other) noexcept;
 
     /**
      * @brief Construct an Environment reading credentials and URLs from custom variable names.
@@ -318,6 +318,7 @@ public:
 
 private:
     bool parsed_ = false;
+    bool trading_stream_url_explicit_ = false;
 
     std::string api_key_id_;
     std::string api_secret_key_;

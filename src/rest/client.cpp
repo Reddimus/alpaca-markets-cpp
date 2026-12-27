@@ -47,42 +47,56 @@ enum class HttpMethod {
 class ConfiguredClient : public httplib::Client {
 public:
     ConfiguredClient(const std::string& base_url, const Environment& environment)
-        : httplib::Client(base_url), retry_(environment.getRetryConfig()) {
+        : httplib::Client(base_url),
+          read_timeout_(boundedTimeout(environment.getTimeoutConfig().read_timeout, std::chrono::seconds{30})) {
         const TimeoutConfig& timeout = environment.getTimeoutConfig();
         set_connection_timeout(boundedTimeout(timeout.connection_timeout, std::chrono::seconds{10}));
-        set_read_timeout(boundedTimeout(timeout.read_timeout, std::chrono::seconds{30}));
+        set_read_timeout(read_timeout_);
         set_write_timeout(boundedTimeout(timeout.write_timeout, std::chrono::seconds{30}));
         set_payload_max_length(std::size_t{64} * 1024U * 1024U);
         set_follow_location(false);
         set_keep_alive(true);
         enable_server_certificate_verification(true);
+        // cpp-httplib can retry after TLS closes without a response, even for an
+        // order that was already received. It buffers headers before writing to
+        // the socket, so reject a second write within the same SDK attempt.
+        set_header_writer([this](httplib::Stream& stream, httplib::Headers& headers) {
+            return std::exchange(headers_written_, true) ? -1 : httplib::detail::write_headers(stream, headers);
+        });
     }
 
-    httplib::Result getWithRetry(const std::string& path, const httplib::Headers& headers) {
-        const int retries = std::clamp(retry_.max_retries, 0, 100);
-        for (int attempt = 0;; ++attempt) {
-            httplib::Result result = httplib::Client::Get(path, headers);
-            if (!result || !retry_.shouldRetry(result->status) || attempt >= retries) {
-                return result;
-            }
-            const std::string retry_after = result->get_header_value("Retry-After");
-            std::uint64_t seed =
-                static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                (static_cast<std::uint64_t>(attempt) + 1ULL);
-            if (seed == 0ULL) {
-                seed = 1ULL;
-            }
-            std::this_thread::sleep_for(retry_.getDelayWithRetryAfter(attempt, retry_after, seed));
-        }
-    }
+    void beginAttempt() noexcept { headers_written_ = false; }
+    [[nodiscard]] std::chrono::seconds readTimeout() const noexcept { return read_timeout_; }
 
 private:
     static std::chrono::seconds boundedTimeout(std::chrono::seconds value, std::chrono::seconds fallback) {
         return value <= std::chrono::seconds::zero() ? fallback : std::min(value, std::chrono::seconds{86400});
     }
 
-    RetryConfig retry_;
+    std::chrono::seconds read_timeout_;
+    bool headers_written_ = false;
 };
+
+bool isStaleKeepAliveError(httplib::Error err, std::chrono::steady_clock::duration elapsed,
+                           std::chrono::seconds read_timeout) noexcept {
+    switch (err) {
+        case httplib::Error::Connection:
+        case httplib::Error::ConnectionClosed:
+        case httplib::Error::Write:
+        case httplib::Error::SSLConnection:
+            return true;
+        case httplib::Error::Read: {
+            // cpp-httplib reports both immediate peer-closed EOF and read timeouts as Error::Read;
+            // only treat fast read failures well below read_timeout as stale keep-alive sockets.
+            const std::chrono::milliseconds timeout_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(read_timeout);
+            const std::chrono::milliseconds margin = std::min(timeout_ms / 4, std::chrono::milliseconds{250});
+            return elapsed < (timeout_ms - margin);
+        }
+        default:
+            return false;
+    }
+}
 
 std::string encodeComponent(std::string_view value) {
     constexpr char kHex[] = "0123456789ABCDEF";
@@ -135,6 +149,15 @@ httplib::Params buildTimeRangeParams(const std::string& start, const std::string
         params.insert({"page_token", page_token});
     }
     return params;
+}
+
+bool hasInvalidHeaderChars(std::string_view value) noexcept {
+    for (const unsigned char c : value) {
+        if (c == '\r' || c == '\n' || c == '\0' || (c < 0x20U && c != '\t') || c == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
 }
 
 httplib::Headers makeHeaders(const Environment& environment) {
@@ -205,8 +228,8 @@ struct Client::TransportPool {
 
     class ScopedLease {
     public:
-        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client, bool reused)
-            : pool_(pool), client_(std::move(client)), reused_(reused) {}
+        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client)
+            : pool_(pool), client_(std::move(client)) {}
 
         ~ScopedLease() noexcept {
             if (client_ == nullptr) {
@@ -226,16 +249,18 @@ struct Client::TransportPool {
         ScopedLease& operator=(const ScopedLease&) = delete;
 
         ConfiguredClient& get() { return *client_; }
-        bool reused() const noexcept { return reused_; }
+        void replace(std::unique_ptr<ConfiguredClient> fresh) noexcept { client_ = std::move(fresh); }
         void discard() { client_.reset(); }
 
     private:
         HostPool& pool_;
         std::unique_ptr<ConfiguredClient> client_;
-        bool reused_ = false;
     };
 
-    explicit TransportPool(const Environment& env) : environment(env), headers(makeHeaders(env)) {
+    explicit TransportPool(const Environment& env)
+        : environment(env),
+          invalid_credentials(hasInvalidHeaderChars(env.getAPIKeyID()) || hasInvalidHeaderChars(env.getAPISecretKey())),
+          headers(invalid_credentials ? httplib::Headers{} : makeHeaders(env)) {
         trading.base_url = env.getTradingBaseURL();
         trading.idle.reserve(kMaxIdleClientsPerHost);
         data.base_url = env.getDataBaseURL();
@@ -273,7 +298,6 @@ struct Client::TransportPool {
     ScopedLease acquire(HostKind host) {
         HostPool& pool = poolFor(host);
         std::unique_ptr<ConfiguredClient> client;
-        bool reused = false;
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         {
             const std::lock_guard<std::mutex> lock(pool.mutex);
@@ -282,34 +306,65 @@ struct Client::TransportPool {
             if (!pool.idle.empty()) {
                 client = std::move(pool.idle.back().client);
                 pool.idle.pop_back();
-                reused = true;
             }
         }
         if (client == nullptr) {
             client = std::make_unique<ConfiguredClient>(pool.base_url, environment);
         }
-        return {pool, std::move(client), reused};
+        return {pool, std::move(client)};
+    }
+
+    Expected<httplib::Response> sendGet(HostKind host, const std::string& path) {
+        if (invalid_credentials) {
+            return std::unexpected<Status>(Status(1, "Invalid API credentials: control characters are not allowed"));
+        }
+        ScopedLease lease = acquire(host);
+        const RetryConfig& retry = environment.getRetryConfig();
+        const int retries = std::clamp(retry.max_retries, 0, 100);
+        bool reconnected = false;
+        for (int attempt = 0;; ++attempt) {
+            // A retryable response can leave even a brand-new lease with an open socket.
+            const bool can_reconnect = attempt < retries && !reconnected && lease.get().is_socket_open() != 0;
+            lease.get().beginAttempt();
+            const std::chrono::steady_clock::time_point attempt_start = std::chrono::steady_clock::now();
+            httplib::Result resp = lease.get().Get(path, headers);
+            const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - attempt_start;
+            if (!resp && can_reconnect && isStaleKeepAliveError(resp.error(), elapsed, lease.get().readTimeout())) {
+                HostPool& pool = poolFor(host);
+                lease.replace(std::make_unique<ConfiguredClient>(pool.base_url, environment));
+                reconnected = true;
+                continue;
+            }
+            if (!resp) {
+                lease.discard();
+                return std::unexpected<Status>(Status(1, "Call to " + path + " returned an empty response"));
+            }
+            if (!retry.shouldRetry(resp->status) || attempt >= retries) {
+                return std::move(resp.value());
+            }
+            const std::string retry_after = resp->get_header_value("Retry-After");
+            std::uint64_t seed =
+                static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                (static_cast<std::uint64_t>(attempt) + 1ULL);
+            if (seed == 0ULL) {
+                seed = 1ULL;
+            }
+            std::this_thread::sleep_for(retry.getDelayWithRetryAfter(attempt, retry_after, seed));
+        }
     }
 
     Expected<httplib::Response> send(HostKind host, HttpMethod method, const std::string& path,
                                      const std::string& body = "") {
+        if (method == HttpMethod::Get) {
+            return sendGet(host, path);
+        }
+        if (invalid_credentials) {
+            return std::unexpected<Status>(Status(1, "Invalid API credentials: control characters are not allowed"));
+        }
         ScopedLease lease = acquire(host);
+        lease.get().beginAttempt();
         httplib::Result resp;
         switch (method) {
-            case HttpMethod::Get:
-                resp = lease.get().getWithRetry(path, headers);
-                if (!resp && lease.reused()) {
-                    lease.discard();
-                    HostPool& pool = poolFor(host);
-                    ScopedLease fresh(pool, std::make_unique<ConfiguredClient>(pool.base_url, environment), false);
-                    resp = fresh.get().getWithRetry(path, headers);
-                    if (!resp) {
-                        fresh.discard();
-                        return std::unexpected<Status>(Status(1, "Call to " + path + " returned an empty response"));
-                    }
-                    return std::move(resp.value());
-                }
-                break;
             case HttpMethod::Post:
                 resp = lease.get().Post(path, headers, body, kJSONContentType);
                 break;
@@ -321,6 +376,8 @@ struct Client::TransportPool {
                 break;
             case HttpMethod::Delete:
                 resp = lease.get().Delete(path, headers);
+                break;
+            case HttpMethod::Get:
                 break;
         }
         if (!resp) {
@@ -398,6 +455,9 @@ struct Client::TransportPool {
                                            const std::string& symbol, const char* item_tag,
                                            const std::string& not_found_msg, CryptoFeed feed) {
         T model;
+        if (symbol.empty()) {
+            return std::make_pair(Status(1, "Symbol must be non-empty"), std::move(model));
+        }
         const std::string url = makeCryptoUrl(endpoint + "?symbols=" + encodeComponent(symbol), feed);
         Expected<std::string> payload = sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
         if (!payload.has_value()) {
@@ -420,6 +480,7 @@ struct Client::TransportPool {
     }
 
     Environment environment;
+    bool invalid_credentials = false;
     httplib::Headers headers;
     HostPool trading;
     HostPool data;
@@ -518,6 +579,9 @@ std::pair<Status, std::vector<std::variant<TradeActivity, NonTradeActivity>>> Cl
 // ==================== Orders ====================
 
 std::pair<Status, Order> Client::getOrder(const std::string& id, bool nested) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Order ID must be non-empty"), Order{});
+    }
     std::string url = "/v2/orders/" + encodeComponent(id);
     if (nested) {
         url += "?nested=true";
@@ -526,6 +590,9 @@ std::pair<Status, Order> Client::getOrder(const std::string& id, bool nested) co
 }
 
 std::pair<Status, Order> Client::getOrderByClientOrderID(const std::string& client_order_id) const {
+    if (client_order_id.empty()) {
+        return std::make_pair(Status(1, "Client order ID must be non-empty"), Order{});
+    }
     const std::string url = "/v2/orders:by_client_order_id?client_order_id=" + encodeComponent(client_order_id);
     return pool_->fetchModel<Order>(HostKind::Trading, HttpMethod::Get, url);
 }
@@ -658,6 +725,9 @@ std::pair<Status, std::vector<Position>> Client::getPositions() const {
 }
 
 std::pair<Status, Position> Client::getPosition(const std::string& symbol) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Position symbol must be non-empty"), Position{});
+    }
     return pool_->fetchModel<Position>(HostKind::Trading, HttpMethod::Get, "/v2/positions/" + encodeComponent(symbol));
 }
 
@@ -731,6 +801,9 @@ std::pair<Status, std::vector<Asset>> Client::getAssets(ActionStatus asset_statu
 }
 
 std::pair<Status, Asset> Client::getAsset(const std::string& symbol) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Asset symbol must be non-empty"), Asset{});
+    }
     return pool_->fetchModel<Asset>(HostKind::Trading, HttpMethod::Get, "/v2/assets/" + encodeComponent(symbol));
 }
 
@@ -753,6 +826,9 @@ std::pair<Status, std::vector<Watchlist>> Client::getWatchlists() const {
 }
 
 std::pair<Status, Watchlist> Client::getWatchlist(const std::string& id) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Watchlist ID must be non-empty"), Watchlist{});
+    }
     return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Get, "/v2/watchlists/" + encodeComponent(id));
 }
 
@@ -764,11 +840,17 @@ std::pair<Status, Watchlist> Client::createWatchlist(const std::string& name,
 
 std::pair<Status, Watchlist> Client::updateWatchlist(const std::string& id, const std::string& name,
                                                      const std::vector<std::string>& symbols) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Watchlist ID must be non-empty"), Watchlist{});
+    }
     return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Put, "/v2/watchlists/" + encodeComponent(id),
                                         makeWatchlistBody(name, symbols));
 }
 
 Status Client::deleteWatchlist(const std::string& id) const {
+    if (id.empty()) {
+        return {1, "Watchlist ID must be non-empty"};
+    }
     const std::string url = "/v2/watchlists/" + encodeComponent(id);
     Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Trading, HttpMethod::Delete, url, "", 204);
     if (!payload.has_value()) {
@@ -778,6 +860,12 @@ Status Client::deleteWatchlist(const std::string& id) const {
 }
 
 std::pair<Status, Watchlist> Client::addSymbolToWatchlist(const std::string& id, const std::string& symbol) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Watchlist ID must be non-empty"), Watchlist{});
+    }
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Watchlist symbol must be non-empty"), Watchlist{});
+    }
     glz::generic_u64 body_obj = glz::generic_u64::object_t{};
     body_obj.get_object()["symbol"] = symbol;
     std::string body;
@@ -787,6 +875,12 @@ std::pair<Status, Watchlist> Client::addSymbolToWatchlist(const std::string& id,
 }
 
 std::pair<Status, Watchlist> Client::removeSymbolFromWatchlist(const std::string& id, const std::string& symbol) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Watchlist ID must be non-empty"), Watchlist{});
+    }
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Watchlist symbol must be non-empty"), Watchlist{});
+    }
     const std::string url = "/v2/watchlists/" + encodeComponent(id) + "/" + encodeComponent(symbol);
     return pool_->fetchModel<Watchlist>(HostKind::Trading, HttpMethod::Delete, url);
 }
@@ -825,11 +919,17 @@ std::pair<Status, Bars> Client::getBars(const std::vector<std::string>& symbols,
 }
 
 std::pair<Status, LatestTrade> Client::getLatestTrade(const std::string& symbol) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), LatestTrade{});
+    }
     return pool_->fetchModel<LatestTrade>(HostKind::Data, HttpMethod::Get,
                                           "/v2/stocks/" + encodeComponent(symbol) + "/trades/latest");
 }
 
 std::pair<Status, LatestQuote> Client::getLatestQuote(const std::string& symbol) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), LatestQuote{});
+    }
     return pool_->fetchModel<LatestQuote>(HostKind::Data, HttpMethod::Get,
                                           "/v2/stocks/" + encodeComponent(symbol) + "/quotes/latest");
 }
@@ -874,6 +974,9 @@ std::pair<Status, std::vector<Announcement>> Client::getAnnouncements(
 }
 
 std::pair<Status, Announcement> Client::getAnnouncement(const std::string& id) const {
+    if (id.empty()) {
+        return std::make_pair(Status(1, "Announcement ID must be non-empty"), Announcement{});
+    }
     return pool_->fetchModel<Announcement>(HostKind::Trading, HttpMethod::Get,
                                            "/v2/corporate_actions/announcements/" + encodeComponent(id));
 }
@@ -927,6 +1030,9 @@ std::pair<Status, OptionContracts> Client::getOptionContracts(
 }
 
 std::pair<Status, OptionContract> Client::getOptionContract(const std::string& symbol_or_id) const {
+    if (symbol_or_id.empty()) {
+        return std::make_pair(Status(1, "Option symbol or contract ID must be non-empty"), OptionContract{});
+    }
     return pool_->fetchModel<OptionContract>(HostKind::Trading, HttpMethod::Get,
                                              "/v2/options/contracts/" + encodeComponent(symbol_or_id));
 }
@@ -934,6 +1040,9 @@ std::pair<Status, OptionContract> Client::getOptionContract(const std::string& s
 // ==================== Market Data - Snapshots & Latest Bars ====================
 
 std::pair<Status, Snapshot> Client::getSnapshot(const std::string& symbol) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), Snapshot{});
+    }
     return pool_->fetchModel<Snapshot>(HostKind::Data, HttpMethod::Get,
                                        "/v2/stocks/" + encodeComponent(symbol) + "/snapshot");
 }
@@ -961,6 +1070,9 @@ std::pair<Status, std::map<std::string, Snapshot>> Client::getSnapshots(const st
 
 std::pair<Status, Bar> Client::getLatestBar(const std::string& symbol) const {
     Bar bar;
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), std::move(bar));
+    }
     const std::string url = "/v2/stocks/" + encodeComponent(symbol) + "/bars/latest";
     Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
     if (!payload.has_value()) {
@@ -995,6 +1107,9 @@ std::pair<Status, std::pair<std::vector<Trade>, std::string>> Client::getTrades(
                                                                                 unsigned int limit,
                                                                                 const std::string& page_token) const {
     std::pair<std::vector<Trade>, std::string> result;
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), std::move(result));
+    }
     const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/trades",
                                         buildTimeRangeParams(start, end, limit, page_token));
     Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
@@ -1022,6 +1137,9 @@ std::pair<Status, std::pair<std::vector<Quote>, std::string>> Client::getQuotes(
                                                                                 unsigned int limit,
                                                                                 const std::string& page_token) const {
     std::pair<std::vector<Quote>, std::string> result;
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), std::move(result));
+    }
     const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/quotes",
                                         buildTimeRangeParams(start, end, limit, page_token));
     Expected<std::string> payload = pool_->sendExpectStatus(HostKind::Data, HttpMethod::Get, url);
@@ -1062,6 +1180,9 @@ std::pair<Status, MultiQuotes> Client::getMultiQuotes(const std::vector<std::str
 std::pair<Status, Auctions> Client::getAuctions(const std::string& symbol, const std::string& start,
                                                 const std::string& end, unsigned int limit,
                                                 const std::string& page_token) const {
+    if (symbol.empty()) {
+        return std::make_pair(Status(1, "Symbol must be non-empty"), Auctions{});
+    }
     const std::string url = appendQuery("/v2/stocks/" + encodeComponent(symbol) + "/auctions",
                                         buildTimeRangeParams(start, end, limit, page_token));
     return pool_->fetchModel<Auctions>(HostKind::Data, HttpMethod::Get, url);

@@ -88,6 +88,8 @@ TEST(StreamUrlTest, ValidAndInvalidUrls) {
 
     EXPECT_FALSE(parseWebSocketUrl("https://api.alpaca.markets").has_value());
     EXPECT_FALSE(parseWebSocketUrl("wss://api.alpaca.markets:70000/stream").has_value());
+    EXPECT_FALSE(parseWebSocketUrl("wss://api.alpaca.markets:/stream").has_value());
+    EXPECT_FALSE(parseWebSocketUrl("wss://[::1]:/stream").has_value());
     EXPECT_FALSE(parseWebSocketUrl("wss://api.alpaca.markets/stream\r\n").has_value());
 }
 

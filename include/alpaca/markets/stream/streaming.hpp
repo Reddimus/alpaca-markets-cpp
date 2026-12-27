@@ -224,7 +224,7 @@ struct StreamConfig {
     DataStreamSubscription data_subscription;
     /// Maximum incoming WebSocket frame size in bytes (disconnects with error if exceeded).
     std::size_t max_frame_bytes = std::size_t{4} * 1024U * 1024U;
-    /// Maximum time `start()` waits for initial WebSocket handshake completion.
+    /// Initial handshake timeout, capped at 65,535 seconds. Nonpositive values use 10 seconds.
     std::chrono::seconds connect_timeout{10};
     /// Keep-alive WebSocket ping interval.
     std::chrono::seconds ping_interval{30};
@@ -239,6 +239,10 @@ struct StreamConfig {
  *
  * Manages a dedicated background service thread, bounded incoming frame reassembly,
  * automatic authentication/subscription, and safe shutdown from any thread (including callbacks).
+ * Destruction and move assignment cancel pending callbacks. A callback already running
+ * keeps its captures until it returns. Neither that callback nor its capture destructors
+ * should use a destroyed or reassigned client. Coordinate moves and destruction with
+ * other users of the client object.
  */
 class Client {
 public:
@@ -272,14 +276,15 @@ public:
 
     /**
      * @brief Start the background WebSocket thread and wait for the handshake to complete.
-     * @return `Status()` once connected, or an error Status if URL/TLS/connection fails.
+     * @return `Status()` once connected, or an error on failure or from any stream callback.
      */
     Status start();
 
-    /// Request graceful shutdown; joins the service thread unless called from inside a callback.
+    /// Request graceful shutdown and join the service thread. From any stream callback,
+    /// including another client's callback, only request shutdown to avoid mutual joins.
     void stop();
 
-    /// Block until the background service thread exits.
+    /// Wait for the current service thread to exit. Returns immediately from any stream callback.
     void wait();
 
     /// Return true while the background service thread is active.
@@ -298,6 +303,10 @@ public:
     Status unsubscribe(const DataStreamSubscription& subscription);
 
 private:
+    friend class Handler;
+    Status startImpl(std::unique_lock<std::mutex> publication_lock);
+    void releaseImpl() noexcept;
+
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
@@ -320,7 +329,7 @@ public:
     /**
      * @brief Connect to the Trading Updates stream, authenticate, listen, and block until stopped or closed.
      * @param env Environment providing credentials and trading stream URL (parsed automatically if needed).
-     * @return `Status()` on clean shutdown via stop() or clean peer close, or an error Status.
+     * @return `Status()` on clean shutdown or peer close, or an error on failure or from a stream callback.
      */
     Status run(Environment& env);
 

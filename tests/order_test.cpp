@@ -210,18 +210,44 @@ TEST(ClientValidationTest, RejectsEmptyIdsAndInvalidClosePositionArgsBeforeNetwo
     Environment env;
     env.setCredentials("k", "s");
     env.setTradingBaseURL("https://127.0.0.1:1");
+    env.setDataBaseURL("https://127.0.0.1:1");
     const Client client(env);
 
     ReplaceOrderRequest rep;
     rep.qty = "1";
-    EXPECT_FALSE(client.replaceOrder("", rep).first.ok());
-    EXPECT_FALSE(client.cancelOrder("").first.ok());
-    EXPECT_FALSE(client.closePosition("").first.ok());
-    EXPECT_FALSE(client.closePosition("AAPL", "1", "50").first.ok());
-    EXPECT_FALSE(client.closePosition("AAPL", "0", "").first.ok());
-    EXPECT_FALSE(client.closePosition("AAPL", "", "0").first.ok());
-    EXPECT_FALSE(client.closePosition("AAPL", "", "100.5").first.ok());
-    EXPECT_FALSE(client.exerciseOptionPosition("").ok());
+    EXPECT_TRUE(client.replaceOrder("", rep).first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.cancelOrder("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.closePosition("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.closePosition("AAPL", "1", "50").first.getMessage().starts_with("closePosition "));
+    EXPECT_TRUE(client.closePosition("AAPL", "0", "").first.getMessage().starts_with("closePosition "));
+    EXPECT_TRUE(client.closePosition("AAPL", "", "0").first.getMessage().starts_with("closePosition "));
+    EXPECT_TRUE(client.closePosition("AAPL", "", "100.5").first.getMessage().starts_with("closePosition "));
+    EXPECT_TRUE(client.exerciseOptionPosition("").getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getOrder("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getOrderByClientOrderID("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getPosition("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getAsset("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getWatchlist("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.updateWatchlist("", "w", {"AAPL"}).first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.deleteWatchlist("").getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.addSymbolToWatchlist("", "AAPL").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.addSymbolToWatchlist("wl-1", "").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.removeSymbolFromWatchlist("", "AAPL").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.removeSymbolFromWatchlist("wl-1", "").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getAnnouncement("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getOptionContract("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestTrade("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestQuote("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getSnapshot("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestBar("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getTrades("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getQuotes("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getAuctions("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestCryptoTrade("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestCryptoQuote("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestCryptoBar("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getLatestCryptoOrderbook("").first.getMessage().ends_with("must be non-empty"));
+    EXPECT_TRUE(client.getCryptoSnapshot("").first.getMessage().ends_with("must be non-empty"));
 }
 
 TEST(ConfigAndUrlTest, CustomEnvNamesTakePrecedenceAndIpv6HostsPreserveBrackets) {

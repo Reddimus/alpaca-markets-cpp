@@ -66,9 +66,12 @@ std::optional<std::string> readEnvVar(const char* name) {
         void operator()(char* ptr) const noexcept { std::free(ptr); }
     };
     std::unique_ptr<char, FreeDeleter> owned(raw);
+    if (owned.get()[0] == '\0') {
+        return std::nullopt;
+    }
     return std::string(owned.get());
 #else
-    if (const char* value = std::getenv(name); value != nullptr) {
+    if (const char* value = std::getenv(name); value != nullptr && *value != '\0') {
         return std::string(value);
     }
     return std::nullopt;
@@ -101,6 +104,54 @@ void cleanseString(std::string& value) noexcept {
 
 Environment::~Environment() noexcept {
     cleanseString(api_secret_key_);
+}
+
+Environment& Environment::operator=(const Environment& other) {
+    if (this == &other) {
+        return *this;
+    }
+    cleanseString(api_secret_key_);
+    parsed_ = other.parsed_;
+    trading_stream_url_explicit_ = other.trading_stream_url_explicit_;
+    api_key_id_ = other.api_key_id_;
+    api_secret_key_ = other.api_secret_key_;
+    trading_base_url_ = other.trading_base_url_;
+    data_base_url_ = other.data_base_url_;
+    broker_base_url_ = other.broker_base_url_;
+    trading_stream_url_ = other.trading_stream_url_;
+    data_stream_url_ = other.data_stream_url_;
+    api_key_id_env_var_ = other.api_key_id_env_var_;
+    api_secret_key_env_var_ = other.api_secret_key_env_var_;
+    trading_base_url_env_var_ = other.trading_base_url_env_var_;
+    data_base_url_env_var_ = other.data_base_url_env_var_;
+    trading_stream_url_env_var_ = other.trading_stream_url_env_var_;
+    retry_config_ = other.retry_config_;
+    timeout_config_ = other.timeout_config_;
+    return *this;
+}
+
+Environment& Environment::operator=(Environment&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    cleanseString(api_secret_key_);
+    parsed_ = other.parsed_;
+    trading_stream_url_explicit_ = other.trading_stream_url_explicit_;
+    api_key_id_ = std::move(other.api_key_id_);
+    api_secret_key_ = std::move(other.api_secret_key_);
+    trading_base_url_ = std::move(other.trading_base_url_);
+    data_base_url_ = std::move(other.data_base_url_);
+    broker_base_url_ = std::move(other.broker_base_url_);
+    trading_stream_url_ = std::move(other.trading_stream_url_);
+    data_stream_url_ = std::move(other.data_stream_url_);
+    api_key_id_env_var_ = std::move(other.api_key_id_env_var_);
+    api_secret_key_env_var_ = std::move(other.api_secret_key_env_var_);
+    trading_base_url_env_var_ = std::move(other.trading_base_url_env_var_);
+    data_base_url_env_var_ = std::move(other.data_base_url_env_var_);
+    trading_stream_url_env_var_ = std::move(other.trading_stream_url_env_var_);
+    retry_config_ = other.retry_config_;
+    timeout_config_ = other.timeout_config_;
+    return *this;
 }
 
 Status Environment::parse() {
@@ -156,8 +207,10 @@ Status Environment::parse() {
     if (std::optional<std::string> stream = readEnv(trading_stream_url_env_var_, "ALPACA_MARKETS_STREAM_URL");
         stream.has_value()) {
         trading_stream_url_ = std::move(*stream);
+        trading_stream_url_explicit_ = true;
     } else {
         trading_stream_url_ = deriveStreamURL(trading_base_url_);
+        trading_stream_url_explicit_ = false;
     }
 
     if (std::optional<std::string> data_stream = readEnvVar("ALPACA_MARKETS_DATA_STREAM_URL");
@@ -230,6 +283,7 @@ void Environment::setCredentials(std::string key_id, std::string secret_key) {
     }
     if (trading_stream_url_.empty()) {
         trading_stream_url_ = deriveStreamURL(trading_base_url_);
+        trading_stream_url_explicit_ = false;
     }
     if (data_stream_url_.empty()) {
         data_stream_url_ = kMarketDataStreamURLIEX;
@@ -239,7 +293,7 @@ void Environment::setCredentials(std::string key_id, std::string secret_key) {
 
 void Environment::setTradingBaseURL(const std::string& url) {
     trading_base_url_ = ensureHttpsScheme(url);
-    if (trading_stream_url_.empty()) {
+    if (!trading_stream_url_explicit_ || trading_stream_url_.empty()) {
         trading_stream_url_ = deriveStreamURL(trading_base_url_);
     }
 }
@@ -254,6 +308,7 @@ void Environment::setBrokerBaseURL(const std::string& url) {
 
 void Environment::setTradingStreamURL(std::string url) {
     trading_stream_url_ = std::move(url);
+    trading_stream_url_explicit_ = !trading_stream_url_.empty();
 }
 
 void Environment::setDataStreamURL(std::string url) {

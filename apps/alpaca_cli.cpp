@@ -173,6 +173,12 @@ int runSample(bool json_mode, const std::string& quote_symbol) {
         }
         return 0;
     }
+    if (!quote_symbol.empty()) {
+        std::cout << std::fixed << std::setprecision(2) << "[OFFLINE SAMPLE] " << quote.symbol << "  Bid $"
+                  << quote.quote.bid_price << " x " << quote.quote.bid_size << "  |  Ask $" << quote.quote.ask_price
+                  << " x " << quote.quote.ask_size << "  (" << quote.quote.timestamp << ")\n";
+        return 0;
+    }
     printStatusHuman("OFFLINE SAMPLE / PAPER", clock, account, &quote, sample_trade);
     return 0;
 }
@@ -255,13 +261,30 @@ int main(int argc, char** argv) {
             status = true;
         } else if (arg == "--json") {
             json_mode = true;
-        } else if (arg == "--quote" && i + 1 < argc) {
-            quote_symbol = argv[++i];
+        } else if (arg == "--quote") {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing symbol for --quote\n\n";
+                printHelp();
+                return 2;
+            }
+            const std::string_view next_arg(argv[++i]);
+            if (next_arg.empty() || next_arg.starts_with('-')) {
+                std::cerr << "Invalid symbol for --quote: " << next_arg << "\n\n";
+                printHelp();
+                return 2;
+            }
+            quote_symbol = std::string(next_arg);
         } else {
             std::cerr << "Unknown or incomplete option: " << arg << "\n\n";
             printHelp();
             return 2;
         }
+    }
+
+    if (status && !quote_symbol.empty()) {
+        std::cerr << "Cannot combine --status and --quote\n\n";
+        printHelp();
+        return 2;
     }
 
     if (sample) {
