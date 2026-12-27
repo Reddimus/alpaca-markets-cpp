@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
                    ? 0
                    : 1;
     }
-    if (mode == "retry") {
+    if (mode == "retry" || mode == "cold_retry_then_stale") {
         return client.v2().getAccount().has_value() ? 0 : 1;
     }
     if (mode == "query") {

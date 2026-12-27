@@ -20,7 +20,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
 - **REST keep-alive retry bounds & path parameter validation (`Client`):**
   - Prevent automatic resubmission of a write when TLS closes without an HTTP response. Count a stale-connection retry against the configured GET retry limit, including `noRetries()`.
-  - Allow one reconnect for a stale pooled socket even after an HTTP retry. Read timeouts, oversized payloads and TLS verification failures do not trigger a reconnect.
+  - Allow one reconnect for a stale socket within the GET retry budget, including a new connection reused after a 503. Read timeouts, oversized payloads and TLS verification failures do not trigger a reconnect.
   - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
 - **Environment configuration & secret zeroization (`Environment`):**
   - Update auto-derived `trading_stream_url_` when `setTradingBaseURL()` changes the REST host unless `setTradingStreamURL()` or a stream environment variable explicitly configured it.
@@ -30,6 +30,11 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Reject missing, empty, or flag-like symbols after `--quote` (for example `--quote --json` or `--quote ""`) and reject conflicting `--status --quote` combinations with exit code `2`; print focused sample quote output for `--sample --quote SYM`.
 - **Documentation (`README.md`):**
   - Clarify that Ubuntu 24.04 requires CMake 3.31+ beyond the distro's default `apt` CMake 3.28 package.
+
+### Documentation
+
+- Add separate build and test instructions for native Windows 11 x64 and
+  Ubuntu 24.04 or 26.04 on WSL 2 in `CONTRIBUTING.md`.
 
 ## [0.3.0] - 2026-12-14
 

@@ -122,7 +122,7 @@ int main() {
 
 ### Requirements
 
-- CMake 3.31+, C++23 compiler (GCC 13+, Clang 18+ with libc++ or Clang 19+ with libstdc++, AppleClang 16+, or MSVC 2022+)
+- CMake 3.31+, C++23 compiler (GCC 13+, Clang 18+ with libc++ or Clang 19+ with libstdc++, AppleClang 16+, or MSVC 19.44+)
 - OpenSSL 3+, zlib, `libwebsockets`, and optionally Brotli (Python 3 for loopback transport tests)
 - Private build-time dependencies fetched with pinned SHA-256 hashes: Glaze `v9.1.0`, cpp-httplib `v0.70.0`, GoogleTest `v1.18.0`, and opt-in Google Benchmark `v1.10.0` (none are installed or exposed in public headers)
 
@@ -155,7 +155,8 @@ Tests, examples, CLI, benchmarks, and fuzzers default to `OFF` when embedded.
 # Ubuntu 24.04 (install CMake 3.31+ from Kitware's APT repo or official binaries; Ubuntu's default apt cmake is 3.28)
 sudo apt install build-essential ninja-build pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev clang-format-18
 # macOS
-brew install cmake ninja pkg-config openssl@3 zlib brotli libwebsockets
+brew install cmake ninja pkg-config zlib brotli libwebsockets
+export CMAKE_PREFIX_PATH="$(brew --prefix "$(brew deps --direct libwebsockets | grep -E '^openssl@[0-9]+$')")"
 
 make build        # Release build (library, tests, examples)
 make cli          # Build opt-in read-only alpaca-cli binary
@@ -182,7 +183,7 @@ export ALPACA_MARKETS_BROKER_URL="https://broker-api.sandbox.alpaca.markets"
 Legacy `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `APCA_API_BASE_URL`, and `APCA_API_DATA_URL` remain supported (`ALPACA_MARKETS_*` takes precedence).
 
 - **Connection pooling & secret hygiene:** `Client` maintains thread-safe idle keep-alive pools per host (Trading, Data, Broker/Sandbox) with lock-free network I/O, TLS verification enabled, redirects disabled, a 64 MiB response cap, and `OPENSSL_cleanse` zeroization of stored API secret material on `Environment` and transport teardown/replacement.
-- **Timeouts & retries:** Default timeouts are 10 s connect / 30 s read / 30 s write (capped at 1 day). `RetryConfig` retries only `GET` HTTP 429 and 5xx responses (clamped to `0..100` retries with `Retry-After` seconds honoring and bounded symmetric exponential backoff jitter); writes (`POST`, `PUT`, `PATCH`, `DELETE`) always execute once.
+- **Timeouts and retries.** Defaults are 10 s to connect and 30 s each for reads and writes, capped at one day. `GET` requests can retry HTTP 429 and 5xx responses with backoff and jitter. One stale keep-alive reconnect counts against the same `0..100` retry budget. The SDK does not retry writes.
 - **Data fidelity:** 64-bit integer IDs preserve full precision; trade/quote sizes and bar volumes use `double` for fractional equities and crypto; invalid numeric fields and trailing JSON are rejected; reused models reset cleanly.
 - **WebSocket safety:** `stream::Client` and `stream::Handler` run libwebsockets on a dedicated service thread, enforce `max_frame_bytes` (default 4 MiB), restrict OpenSSL trust to default system/OpenSSL verify paths, fail closed on unauthenticated streams, and support safe `stop()` from callbacks.
 

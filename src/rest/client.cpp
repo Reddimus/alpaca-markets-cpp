@@ -219,8 +219,8 @@ struct Client::TransportPool {
 
     class ScopedLease {
     public:
-        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client, bool reused)
-            : pool_(pool), client_(std::move(client)), reused_(reused) {}
+        ScopedLease(HostPool& pool, std::unique_ptr<ConfiguredClient> client)
+            : pool_(pool), client_(std::move(client)) {}
 
         ~ScopedLease() noexcept {
             if (client_ == nullptr) {
@@ -240,17 +240,12 @@ struct Client::TransportPool {
         ScopedLease& operator=(const ScopedLease&) = delete;
 
         ConfiguredClient& get() { return *client_; }
-        bool reused() const noexcept { return reused_; }
-        void replace(std::unique_ptr<ConfiguredClient> fresh) noexcept {
-            client_ = std::move(fresh);
-            reused_ = false;
-        }
+        void replace(std::unique_ptr<ConfiguredClient> fresh) noexcept { client_ = std::move(fresh); }
         void discard() { client_.reset(); }
 
     private:
         HostPool& pool_;
         std::unique_ptr<ConfiguredClient> client_;
-        bool reused_ = false;
     };
 
     explicit TransportPool(const Environment& env) : environment(env), headers(makeHeaders(env)) {
@@ -291,7 +286,6 @@ struct Client::TransportPool {
     ScopedLease acquire(HostKind host) {
         HostPool& pool = poolFor(host);
         std::unique_ptr<ConfiguredClient> client;
-        bool reused = false;
         const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
         {
             const std::lock_guard<std::mutex> lock(pool.mutex);
@@ -300,28 +294,30 @@ struct Client::TransportPool {
             if (!pool.idle.empty()) {
                 client = std::move(pool.idle.back().client);
                 pool.idle.pop_back();
-                reused = true;
             }
         }
         if (client == nullptr) {
             client = std::make_unique<ConfiguredClient>(pool.base_url, environment);
         }
-        return {pool, std::move(client), reused};
+        return {pool, std::move(client)};
     }
 
     Expected<httplib::Response> sendGet(HostKind host, const std::string& path) {
         ScopedLease lease = acquire(host);
         const RetryConfig& retry = environment.getRetryConfig();
         const int retries = std::clamp(retry.max_retries, 0, 100);
+        bool reconnected = false;
         for (int attempt = 0;; ++attempt) {
+            // A retryable response can leave even a brand-new lease with an open socket.
+            const bool can_reconnect = attempt < retries && !reconnected && lease.get().is_socket_open() != 0;
             lease.get().beginAttempt();
             const std::chrono::steady_clock::time_point attempt_start = std::chrono::steady_clock::now();
             httplib::Result resp = lease.get().Get(path, headers);
             const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - attempt_start;
-            if (!resp && attempt < retries && lease.reused() &&
-                isStaleKeepAliveError(resp.error(), elapsed, lease.get().readTimeout())) {
+            if (!resp && can_reconnect && isStaleKeepAliveError(resp.error(), elapsed, lease.get().readTimeout())) {
                 HostPool& pool = poolFor(host);
                 lease.replace(std::make_unique<ConfiguredClient>(pool.base_url, environment));
+                reconnected = true;
                 continue;
             }
             if (!resp) {
