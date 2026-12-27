@@ -543,10 +543,16 @@ TEST(WebSocketLoopbackTest, TradingAuthorizationFailsClosedOnNonAuthorizedStatus
     std::string error_msg;
     bool saw_authenticated = false;
 
+    std::atomic<int> auth_reply_count{0};
     Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
         if (st == ConnectionState::Authenticated) {
             saw_authenticated = true;
+        }
+    });
+    client.onTradingReply([&](const Reply& reply) {
+        if (reply.reply_type == ReplyType::Authorization) {
+            auth_reply_count.fetch_add(1);
         }
     });
     client.onError([&](const Status& err) {
@@ -561,6 +567,8 @@ TEST(WebSocketLoopbackTest, TradingAuthorizationFailsClosedOnNonAuthorizedStatus
         ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds{5}, [&]() { return !error_msg.empty(); }));
     }
     client.wait();
+    EXPECT_NE(error_msg.find("authentication rejected"), std::string::npos);
+    EXPECT_EQ(auth_reply_count.load(), 1);
     EXPECT_FALSE(saw_authenticated);
     EXPECT_FALSE(client.isRunning());
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
@@ -910,38 +918,65 @@ TEST(WebSocketLoopbackTest, WorkerThreadLocalDestructorStopDuringExternalStopDoe
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
 }
 
-TEST(WebSocketLoopbackTest, RejectedTradingAuthorizationDeliversErrorAndReply) {
-    LoopbackWsServer server({R"({"stream":"authorization","data":{"status":"unauthorized"}})"}, nullptr);
+TEST(WebSocketLoopbackTest, ExternalStartWaitsForWorkerThreadLocalDestructorDuringCallbackDestroy) {
+    LoopbackWsServer server({}, nullptr);
+    server.setRejectHandshake(true);
     Environment env;
-    env.setCredentials("k", "s");
     StreamConfig cfg;
-    cfg.mode = StreamMode::TradingUpdates;
     cfg.url = server.url("/stream");
-    cfg.auto_authenticate = true;
+    cfg.auto_authenticate = false;
+    cfg.connect_timeout = std::chrono::seconds{5};
 
-    std::atomic<int> error_count{0};
-    std::atomic<int> reply_count{0};
-    Client client(env, cfg);
-    client.onError([&](const Status& err) {
-        if (err.getMessage().find("authentication rejected") != std::string::npos) {
-            error_count.fetch_add(1);
+    struct TlsState {
+        std::atomic<bool> start_returned{false};
+        std::atomic<bool> dtor_done{false};
+        std::promise<void> dtor_entered;
+        std::promise<void> release_dtor;
+        std::shared_future<void> release_future{release_dtor.get_future().share()};
+    };
+    struct TlsGuard {
+        std::shared_ptr<TlsState> state;
+        ~TlsGuard() {
+            if (state) {
+                state->dtor_entered.set_value();
+                (void)state->release_future.wait_for(std::chrono::seconds{5});
+                state->dtor_done.store(true, std::memory_order_release);
+            }
+        }
+        static void install(std::shared_ptr<TlsState> s) {
+            thread_local TlsGuard guard;
+            guard.state = std::move(s);
+        }
+    };
+
+    const std::shared_ptr<TlsState> state = std::make_shared<TlsState>();
+    std::future<void> entered_future = state->dtor_entered.get_future();
+    std::atomic<bool> installed{false};
+    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
+    client->onStateChange([&](ConnectionState st) {
+        if (st == ConnectionState::Connecting && !installed.exchange(true)) {
+            TlsGuard::install(state);
+            client.reset();
         }
     });
-    client.onTradingReply([&](const Reply& reply) {
-        if (reply.reply_type == ReplyType::Authorization) {
-            reply_count.fetch_add(1);
+
+    std::atomic<bool> returned_before_release{false};
+    std::future<void> releaser = std::async(std::launch::async, [&] {
+        if (entered_future.wait_for(std::chrono::seconds{5}) == std::future_status::ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{150});
+            returned_before_release.store(state->start_returned.load(std::memory_order_acquire),
+                                          std::memory_order_release);
+            state->release_dtor.set_value();
         }
     });
 
-    ASSERT_TRUE(client.start().ok());
-    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-    while (client.isRunning() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    }
-    client.stop();
-    EXPECT_EQ(error_count.load(), 1);
-    EXPECT_EQ(reply_count.load(), 1);
-    EXPECT_FALSE(client.isRunning());
+    const Status status = client->start();
+    state->start_returned.store(true, std::memory_order_release);
+    releaser.wait();
+    EXPECT_FALSE(status.ok());
+    EXPECT_FALSE(returned_before_release.load(std::memory_order_acquire));
+    EXPECT_TRUE(state->dtor_done.load(std::memory_order_acquire));
+    EXPECT_EQ(client, nullptr);
 }
 
 TEST(WebSocketLoopbackTest, StartupConnectionErrorDeliversOnErrorBeforeStartReturns) {
