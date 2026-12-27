@@ -29,7 +29,7 @@ TEST(ParseReplyTest, Authorization) {
     const std::string json = R"({"stream": "authorization", "data": {}})";
     auto [status, reply] = parseReply(json);
 
-    EXPECT_TRUE(status.ok());
+    ASSERT_TRUE(status.ok()) << status.getMessage();
     EXPECT_EQ(reply.reply_type, ReplyType::Authorization);
 }
 
@@ -42,13 +42,14 @@ TEST(ParseReplyTest, Listening) {
 }
 
 TEST(ParseReplyTest, TradeUpdates) {
-    const std::string json = R"({"stream": "trade_updates", "data": {"event": "fill"}})";
+    const std::string json = R"({"stream": "trade_updates", "data": {"event": "fill", "order": {"id": "ord-9"}}})";
     auto [status, reply] = parseReply(json);
 
-    EXPECT_TRUE(status.ok());
+    ASSERT_TRUE(status.ok()) << status.getMessage();
     EXPECT_EQ(reply.reply_type, ReplyType::Update);
     EXPECT_EQ(reply.stream_type, StreamType::TradeUpdates);
-    EXPECT_NE(reply.data.find("fill"), std::string::npos);
+    EXPECT_NE(reply.data.find("\"fill\""), std::string::npos);
+    EXPECT_NE(reply.data.find("ord-9"), std::string::npos);
 }
 
 TEST(ParseReplyTest, AccountUpdates) {

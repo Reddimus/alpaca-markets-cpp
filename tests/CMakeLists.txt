@@ -33,6 +33,8 @@ if(ALPACA_MARKETS_ENABLE_SANITIZERS OR ALPACA_MARKETS_ENABLE_THREAD_SANITIZER)
     add_test(NAME alpaca_markets_parse_benchmark COMMAND alpaca_markets_parse_benchmark --no-timing)
 else()
     add_test(NAME alpaca_markets_parse_benchmark COMMAND alpaca_markets_parse_benchmark $<$<CONFIG:Debug>:--no-timing>)
+    # Keep the latency guard isolated even when CTest schedules the rest of the suite in parallel.
+    set_tests_properties(alpaca_markets_parse_benchmark PROPERTIES RUN_SERIAL TRUE)
 endif()
 set_tests_properties(alpaca_markets_parse_benchmark PROPERTIES TIMEOUT 30)
 

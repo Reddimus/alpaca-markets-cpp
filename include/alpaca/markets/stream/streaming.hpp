@@ -178,7 +178,8 @@ public:
 std::pair<Status, Reply> parseReply(const std::string& text);
 
 /**
- * @brief Parse a Market Data v2, Crypto v1beta3, or Options v1beta1 JSON array frame into DataMessage records.
+ * @brief Parse a JSON array of Market Data v2, Crypto v1beta3, or Options v1beta1 events.
+ * @note Live option streams require binary MessagePack decoding, which is not yet implemented.
  * @param payload Raw WebSocket frame text.
  * @return Vector of decoded DataMessage entries or a parse error Status.
  */
@@ -190,7 +191,7 @@ std::pair<Status, Reply> parseReply(const std::string& text);
 enum class StreamMode {
     /// Alpaca Trading Updates stream (`authenticate` + `listen`).
     TradingUpdates,
-    /// Alpaca Market Data v2, Crypto v1beta3, or Options v1beta1 stream (`auth` + `subscribe`).
+    /// Alpaca Market Data v2 or Crypto v1beta3 JSON stream (`auth` + `subscribe`).
     MarketData,
 };
 
@@ -216,7 +217,9 @@ enum class ConnectionState {
 struct StreamConfig {
     /// Trading Updates vs Market Data v2 protocol mode.
     StreamMode mode = StreamMode::TradingUpdates;
-    /// Explicit `wss://` or `ws://` URL; when empty, derived from Environment for the selected mode.
+    /// Explicit `wss://` or `ws://` URL. Defaults to the Environment URL for the selected mode.
+    /// `kOptionDataStreamURLIndicative` and `kOptionDataStreamURLOPRA` identify live option feeds,
+    /// but the client cannot yet decode their binary MessagePack frames.
     std::string url;
     /// Channels subscribed automatically after authentication in `TradingUpdates` mode.
     std::set<StreamType> trading_streams = {StreamType::TradeUpdates, StreamType::AccountUpdates};
@@ -265,7 +268,7 @@ public:
 
     /// Register a callback invoked for parsed Trading Updates replies.
     void onTradingReply(std::function<void(const Reply&)> callback);
-    /// Register a callback invoked for parsed Market Data v2, Crypto v1beta3, or Options v1beta1 events.
+    /// Register a callback invoked for parsed JSON market data events.
     void onDataMessage(std::function<void(const DataMessage&)> callback);
     /// Register a callback invoked for every raw incoming WebSocket frame payload.
     void onRawMessage(std::function<void(std::string_view)> callback);
