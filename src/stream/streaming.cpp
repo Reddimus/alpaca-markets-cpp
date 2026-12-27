@@ -467,7 +467,8 @@ struct Client::Impl {
     ~Impl() noexcept {
         cleanseTxQueueLocked();
         if (service_thread.joinable()) {
-            if (service_thread.isCurrentThread()) {
+            if (service_thread.isCurrentThread() || on_service_thread ||
+                (callback_retired_generation != 0 && callback_retired_generation == generation)) {
                 if (retired_services) {
                     retired_services->adopt(std::move(service_thread));
                 } else {
@@ -1357,6 +1358,28 @@ struct Client::Impl {
         return std::find(active_waiters.begin(), active_waiters.end(), target) != active_waiters.end();
     }
 
+    // Caller must hold lifecycle_mutex; unlocks life_lock before adopting into RetiredServices.
+    void adoptIfCallbackRetired(std::unique_lock<std::mutex>& life_lock) noexcept {
+        WorkerThread worker;
+        std::shared_ptr<RetiredServices> pool;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (callback_retired_generation != 0 && callback_retired_generation == generation &&
+                service_thread.joinable()) {
+                worker = std::move(service_thread);
+                pool = retired_services;
+            }
+        }
+        if (worker.joinable()) {
+            life_lock.unlock();
+            if (pool) {
+                pool->adopt(std::move(worker));
+            } else {
+                worker.detach();
+            }
+        }
+    }
+
     struct WaiterGuard {
         // Caller must hold target.mutex with capacity reserved in active_waiters.
         WaiterGuard(Impl& target, std::uint64_t gen, std::adopt_lock_t /*tag*/) : self(target), target_gen(gen) {
@@ -1378,17 +1401,25 @@ struct Client::Impl {
                     self.active_waiters.erase(it);
                 }
                 should_join = self.retired && self.generation == target_gen &&
+                              self.callback_retired_generation != target_gen &&
                               !self.hasActiveWaiterLocked(target_gen) && !on_service_thread;
             }
             if (should_join) {
-                const std::lock_guard<std::mutex> life_lock(self.lifecycle_mutex);
-                if (self.generation == target_gen && self.service_thread.joinable()) {
+                std::unique_lock<std::mutex> life_lock(self.lifecycle_mutex);
+                bool callback_retired = false;
+                {
+                    const std::lock_guard<std::mutex> lock(self.mutex);
+                    callback_retired =
+                        self.callback_retired_generation != 0 && self.callback_retired_generation == target_gen;
+                }
+                if (!callback_retired && self.generation == target_gen && self.service_thread.joinable()) {
                     try {
                         self.service_thread.join();
                     } catch (...) {  // NOLINT(bugprone-empty-catch): destructor cannot propagate exceptions
                         self.service_thread.detach();
                     }
                 }
+                self.adoptIfCallbackRetired(life_lock);
             }
         }
 
@@ -1399,12 +1430,21 @@ struct Client::Impl {
     void waitForService(std::uint64_t target) {
         {
             std::unique_lock<std::mutex> lock(mutex);
-            cv.wait(lock, [&]() { return !running || generation != target; });
+            cv.wait(lock, [&]() {
+                return !running || generation != target ||
+                       (callback_retired_generation != 0 && callback_retired_generation == target);
+            });
         }
-        const std::lock_guard<std::mutex> life_lock(lifecycle_mutex);
-        if (generation == target && service_thread.joinable()) {
+        std::unique_lock<std::mutex> life_lock(lifecycle_mutex);
+        bool skip_join = false;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            skip_join = callback_retired_generation != 0 && callback_retired_generation == target;
+        }
+        if (!skip_join && generation == target && service_thread.joinable()) {
             service_thread.join();
         }
+        adoptIfCallbackRetired(life_lock);
     }
 
     void stopImpl(bool wait_for_exit) {
@@ -1416,9 +1456,11 @@ struct Client::Impl {
             const std::lock_guard<std::mutex> lock(mutex);
             stop_requested = true;
             target = generation;
-            if (wait_for_exit) {
+            if (wait_for_exit && (callback_retired_generation == 0 || callback_retired_generation != target)) {
                 active_waiters.reserve(active_waiters.size() + 1U);
                 waiter_guard.emplace(*this, target, std::adopt_lock);
+            } else {
+                wait_for_exit = false;
             }
         }
         cancelService();
@@ -1451,6 +1493,7 @@ struct Client::Impl {
 
     Callbacks callbacks;
     bool retired = false;
+    std::uint64_t callback_retired_generation = 0;
     std::vector<std::uint64_t> active_waiters;
 
     std::mutex cancel_mutex;
@@ -1480,28 +1523,16 @@ void Client::releaseImpl() noexcept {
             const std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->retired = true;
             outgoing = std::move(impl_->callbacks);
+            if (Impl::on_service_thread && impl_->generation != 0 && !impl_->hasActiveWaiterLocked(impl_->generation)) {
+                impl_->callback_retired_generation = impl_->generation;
+            }
         }
+        impl_->cv.notify_all();
         stop();
         if (Impl::on_service_thread) {
             std::unique_lock<std::mutex> lock(impl_->lifecycle_mutex, std::try_to_lock);
-            if (lock.owns_lock() && impl_->service_thread.joinable()) {
-                Impl::WorkerThread worker;
-                std::shared_ptr<Impl::RetiredServices> pool;
-                {
-                    const std::lock_guard<std::mutex> state_lock(impl_->mutex);
-                    if (!impl_->hasActiveWaiterLocked(impl_->generation) && impl_->service_thread.joinable()) {
-                        worker = std::move(impl_->service_thread);
-                        pool = impl_->retired_services;
-                    }
-                }
-                lock.unlock();
-                if (worker.joinable()) {
-                    if (pool) {
-                        pool->adopt(std::move(worker));
-                    } else {
-                        worker.detach();
-                    }
-                }
+            if (lock.owns_lock()) {
+                impl_->adoptIfCallbackRetired(lock);
             }
         }
     } catch (...) {  // NOLINT(bugprone-empty-catch): release the client even if the thread join failed.
@@ -1588,39 +1619,52 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
 
     std::optional<Impl::WaiterGuard> waiter_guard;
     {
-        const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+        std::unique_lock<std::mutex> life_lock(shared->lifecycle_mutex);
         if (shared->service_thread.joinable()) {
+            bool is_retired = false;
             bool still_running = false;
             {
                 const std::lock_guard<std::mutex> lock(shared->mutex);
+                is_retired = shared->retired;
                 still_running = shared->running;
+            }
+            if (is_retired) {
+                shared->adoptIfCallbackRetired(life_lock);
+                return {1, "WebSocket client is shutting down"};
             }
             if (still_running) {
                 return {1, "WebSocket client is already running"};
             }
             shared->service_thread.join();
         }
+        bool is_retired = false;
         {
             const std::lock_guard<std::mutex> lock(shared->mutex);
             if (shared->retired) {
-                return {1, "WebSocket client is shutting down"};
+                is_retired = true;
+            } else {
+                shared->stop_requested = false;
+                shared->connect_settled = false;
+                shared->connect_status = Status();
+                shared->cleanseTxQueueLocked();
+                shared->sent_data_auth = false;
+                shared->rx_buffer.clear();
+                shared->retired_services = shared_retired;
+                shared->callback_retired_generation = 0;
+                shared->active_waiters.reserve(shared->active_waiters.size() + 1U);
+                shared->service_thread = Impl::WorkerThread([shared, url = *parsed]() mutable {
+                    Impl::on_service_thread = true;
+                    shared->serviceLoop(url);
+                    shared.reset();
+                });
+                shared->running = true;
+                ++shared->generation;
+                waiter_guard.emplace(*shared, shared->generation, std::adopt_lock);
             }
-            shared->stop_requested = false;
-            shared->connect_settled = false;
-            shared->connect_status = Status();
-            shared->cleanseTxQueueLocked();
-            shared->sent_data_auth = false;
-            shared->rx_buffer.clear();
-            shared->retired_services = shared_retired;
-            shared->active_waiters.reserve(shared->active_waiters.size() + 1U);
-            shared->service_thread = Impl::WorkerThread([shared, url = *parsed]() mutable {
-                Impl::on_service_thread = true;
-                shared->serviceLoop(url);
-                shared.reset();
-            });
-            shared->running = true;
-            ++shared->generation;
-            waiter_guard.emplace(*shared, shared->generation, std::adopt_lock);
+        }
+        if (is_retired) {
+            shared->adoptIfCallbackRetired(life_lock);
+            return {1, "WebSocket client is shutting down"};
         }
     }
     if (publication_lock.owns_lock()) {
@@ -1664,6 +1708,9 @@ void Client::wait() {
     {
         const std::lock_guard<std::mutex> lock(shared->mutex);
         generation = shared->generation;
+        if (shared->callback_retired_generation != 0 && shared->callback_retired_generation == generation) {
+            return;
+        }
         shared->active_waiters.reserve(shared->active_waiters.size() + 1U);
         waiter_guard.emplace(*shared, generation, std::adopt_lock);
     }
