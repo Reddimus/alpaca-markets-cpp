@@ -235,12 +235,29 @@ jobs:
           Write-Host "MSVC $compiler"
           "compiler=$compiler" >> $env:GITHUB_OUTPUT
 
+      - name: Bootstrap vcpkg and identify its build tools
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet --depth 1 origin $baseline
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --quiet --detach $baseline
+          & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          # vcpkg includes the versions of its selected tools in each package ABI.
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe"
+          $cmake = & $vcpkg fetch cmake --x-stderr-status
+          $pwsh = & $vcpkg fetch powershell-core --x-stderr-status
+          $cmakeVersion = (& $cmake -E capabilities | ConvertFrom-Json).version.string
+          $pwshVersion = (& $pwsh --version) -replace '^PowerShell ', ''
+          "tools=cmake-$cmakeVersion-pwsh-$pwshVersion" >> $env:GITHUB_OUTPUT
+
       - name: Restore vcpkg binaries
         id: vcpkg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
-          key: vcpkg-v1-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.msvc.outputs.compiler }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-v1-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.msvc.outputs.compiler }}-${{ hashFiles('vcpkg.json') }}-${{ steps.vcpkg.outputs.tools }}
           restore-keys: vcpkg-v1-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.msvc.outputs.compiler }}-
 
       - name: Install vcpkg manifest
@@ -248,10 +265,6 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force .vcpkg-cache | Out-Null
-          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
-          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet --depth 1 origin $baseline
-          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --quiet --detach $baseline
-          & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --triplet $env:VCPKG_TARGET_TRIPLET `
             "--x-install-root=$env:GITHUB_WORKSPACE/build/vcpkg_installed"
 

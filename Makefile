@@ -2,6 +2,9 @@ BUILD_DIR ?= build
 CMAKE_BUILD_TYPE ?= Release
 CMAKE_ARGS ?=
 CTEST_FLAGS := --output-on-failure --no-tests=error --timeout 120
+# Honor smaller caller limits while keeping both suites bounded (CTest treats zero as unlimited).
+TEST_JOBS := $(or $(filter 1 2 3,$(CTEST_PARALLEL_LEVEL)),4)
+SANITIZER_TEST_JOBS := $(or $(filter 1,$(CTEST_PARALLEL_LEVEL)),2)
 CLANG_FORMAT ?= clang-format
 DOXYGEN ?= doxygen
 PYTHON ?= python3
@@ -37,7 +40,7 @@ models rest stream: configure
 	cmake --build $(BUILD_DIR) --target alpaca_markets_$@ --parallel $(NPROC)
 
 test: build
-	ctest --test-dir $(BUILD_DIR) $(CTEST_FLAGS) --parallel 4
+	ctest --test-dir $(BUILD_DIR) $(CTEST_FLAGS) --parallel $(TEST_JOBS)
 
 lint:
 	$(CLANG_FORMAT) --dry-run --Werror $(SOURCES)
@@ -52,14 +55,14 @@ sanitize:
 	cmake --build build-asan --parallel $(NPROC)
 	ASAN_OPTIONS=$${ASAN_OPTIONS:-$(ASAN_OPTIONS_DEFAULT)} \
 	UBSAN_OPTIONS=$${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1} \
-		ctest --test-dir build-asan $(CTEST_FLAGS) --parallel 2
+		ctest --test-dir build-asan $(CTEST_FLAGS) --parallel $(SANITIZER_TEST_JOBS)
 
 tsan:
 	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_THREAD_SANITIZER=ON \
 		-DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
 	cmake --build build-tsan --parallel $(NPROC)
 	TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
-		ctest --test-dir build-tsan $(CTEST_FLAGS) --parallel 2
+		ctest --test-dir build-tsan $(CTEST_FLAGS) --parallel $(SANITIZER_TEST_JOBS)
 
 configure-tidy:
 	cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_CLANG_TIDY=ON \
