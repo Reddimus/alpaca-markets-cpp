@@ -153,6 +153,8 @@ public:
 
     [[nodiscard]] std::string caPath() const { return ca_path_; }
 
+    void setRejectHandshake(bool reject) { reject_handshake_.store(reject); }
+
     [[nodiscard]] std::vector<std::string> receivedMessages() const {
         const std::lock_guard<std::mutex> lock(mutex_);
         return received_;
@@ -166,6 +168,13 @@ private:
             return 0;
         }
         switch (reason) {
+            case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION: {
+                if (self->reject_handshake_.load()) {
+                    lws_return_http_status(wsi, HTTP_STATUS_FORBIDDEN, nullptr);
+                    return 1;
+                }
+                return 0;
+            }
             case LWS_CALLBACK_ESTABLISHED: {
                 {
                     const std::lock_guard<std::mutex> lock(self->mutex_);
@@ -316,6 +325,7 @@ private:
     lws_context* context_ = nullptr;
     int port_ = 0;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> reject_handshake_{false};
     std::thread thread_;
     std::string rx_;
     mutable std::mutex mutex_;
@@ -935,14 +945,11 @@ TEST(WebSocketLoopbackTest, RejectedTradingAuthorizationDeliversErrorAndReply) {
 }
 
 TEST(WebSocketLoopbackTest, StartupConnectionErrorDeliversOnErrorBeforeStartReturns) {
-    std::string closed_url;
-    {
-        LoopbackWsServer server({}, nullptr);
-        closed_url = server.url("/stream");
-    }
+    LoopbackWsServer server({}, nullptr);
+    server.setRejectHandshake(true);
     Environment env;
     StreamConfig cfg;
-    cfg.url = closed_url;
+    cfg.url = server.url("/stream");
     cfg.auto_authenticate = false;
     cfg.connect_timeout = std::chrono::seconds{2};
 
