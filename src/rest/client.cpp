@@ -318,7 +318,7 @@ struct Client::TransportPool {
             const std::chrono::steady_clock::time_point attempt_start = std::chrono::steady_clock::now();
             httplib::Result resp = lease.get().Get(path, headers);
             const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - attempt_start;
-            if (!resp && attempt == 0 && retries > 0 && lease.reused() &&
+            if (!resp && attempt < retries && lease.reused() &&
                 isStaleKeepAliveError(resp.error(), elapsed, lease.get().readTimeout())) {
                 HostPool& pool = poolFor(host);
                 lease.replace(std::make_unique<ConfiguredClient>(pool.base_url, environment));

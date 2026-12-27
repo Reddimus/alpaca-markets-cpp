@@ -19,7 +19,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
 - **REST keep-alive retry bounds & path parameter validation (`Client`):**
   - Prevent automatic resubmission of a write when TLS closes without an HTTP response. Count a stale-connection retry against the configured GET retry limit, including `noRetries()`.
-  - Restrict pooled keep-alive transparent reconnects on `GET` to stale-socket transport errors on attempt 0, preventing reused connections from doubling read timeouts, retrying oversized payloads or TLS verification errors, or exceeding `max_retries`.
+  - Allow one reconnect for a stale pooled socket even after an HTTP retry. Read timeouts, oversized payloads and TLS verification failures do not trigger a reconnect.
   - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
 - **Environment configuration & secret zeroization (`Environment`):**
   - Update auto-derived `trading_stream_url_` when `setTradingBaseURL()` changes the REST host unless `setTradingStreamURL()` or a stream environment variable explicitly configured it.

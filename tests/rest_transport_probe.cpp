@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
     if (mode == "no_retries" || mode == "reconnect_budget") {
         return client.v2().getClock() && !client.v2().getAccount() ? 0 : 1;
     }
-    if (mode == "stale_keepalive") {
+    if (mode == "stale_keepalive" || mode == "retry_then_stale") {
         if (!client.v2().getClock().has_value()) {
             return 1;
         }

@@ -756,9 +756,9 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
     };
     std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
     std::shared_ptr<ImplDestroyedSentinel> sentinel = std::make_shared<ImplDestroyedSentinel>(state);
-    state->client = std::make_unique<Client>(env, cfg);
+    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
 
-    state->client->onRawMessage([state](std::string_view) {
+    client->onRawMessage([state](std::string_view) {
         std::unique_ptr<Client> to_destroy;
         {
             std::unique_lock<std::mutex> lock(state->mu);
@@ -770,7 +770,7 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
         to_destroy.reset();
         state->cv.notify_all();
     });
-    state->client->onStateChange([state, sentinel = std::move(sentinel)](ConnectionState st) {
+    client->onStateChange([state, sentinel = std::move(sentinel)](ConnectionState st) {
         if (st == ConnectionState::Disconnected) {
             const std::lock_guard<std::mutex> lock(state->mu);
             state->disconnected = true;
@@ -778,21 +778,27 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
         }
     });
 
-    ASSERT_TRUE(state->client->start().ok());
-    ASSERT_TRUE(state->client->sendText("trigger").ok());
+    ASSERT_TRUE(client->start().ok());
+    const bool sent = client->sendText("trigger").ok();
     {
         const std::lock_guard<std::mutex> lock(state->mu);
+        if (sent) {
+            state->client = std::move(client);
+        }
         state->ready_to_destroy = true;
     }
     state->cv.notify_all();
+    ASSERT_TRUE(sent);
 
     {
         std::unique_lock<std::mutex> lock(state->mu);
-        ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() {
+        EXPECT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() {
             return state->destroyed_in_callback && state->disconnected && state->impl_destroyed;
         }));
-        EXPECT_EQ(state->client, nullptr);
+        // Reclaim the client on timeout so its callbacks cannot keep state alive.
+        client = std::move(state->client);
     }
+    EXPECT_EQ(client, nullptr);
 }
 
 TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {

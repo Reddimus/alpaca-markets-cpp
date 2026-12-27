@@ -901,7 +901,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    static void stopImpl(std::shared_ptr<Impl> shared) {
+    static void stopImpl(const std::shared_ptr<Impl>& shared) {
         if (!shared) {
             return;
         }
@@ -1094,7 +1094,9 @@ Status Client::start() {
 }
 
 void Client::stop() {
-    Impl::stopImpl(impl_);
+    // A callback may destroy the wrapper while stopImpl joins the service thread.
+    const std::shared_ptr<Impl> shared = impl_;
+    Impl::stopImpl(shared);
 }
 
 void Client::wait() {
