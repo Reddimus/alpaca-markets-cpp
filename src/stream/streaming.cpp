@@ -765,10 +765,10 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void serviceLoop(const ParsedWebSocketUrl& parsed) {
+        current_service = this;
         bool already_stopped = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            service_tid = std::this_thread::get_id();
             already_stopped = stop_requested;
         }
         if (already_stopped) {
@@ -879,7 +879,6 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             ~FinishGuard() noexcept {
                 const std::lock_guard<std::mutex> lock(self.mutex);
                 self.running = false;
-                self.service_tid = std::thread::id{};
                 self.cv.notify_all();
             }
         };
@@ -901,26 +900,27 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    static void stopImpl(const std::shared_ptr<Impl>& shared) {
-        if (!shared) {
-            return;
-        }
-        bool on_service_thread = false;
+    void waitForService(std::uint64_t target) {
         {
-            const std::lock_guard<std::mutex> lock(shared->mutex);
-            on_service_thread = (std::this_thread::get_id() == shared->service_tid);
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&]() { return !running || generation != target; });
         }
-        if (on_service_thread) {
-            // A caller holding lifecycle_mutex may already be joining this callback.
-            shared->requestStopInternal();
-            return;
+        const std::lock_guard<std::mutex> life_lock(lifecycle_mutex);
+        if (generation == target && service_thread.joinable()) {
+            service_thread.join();
         }
+    }
 
-        // Publish cancellation after any concurrent launch has reset stop_requested.
-        const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
-        shared->requestStopInternal();
-        if (shared->service_thread.joinable()) {
-            shared->service_thread.join();
+    void stopImpl(bool wait_for_exit) {
+        std::uint64_t target = 0;
+        {
+            // Serialize cancellation with launch, but never wait for a callback under this lock.
+            const std::lock_guard<std::mutex> life_lock(lifecycle_mutex);
+            requestStopInternal();
+            target = generation;
+        }
+        if (wait_for_exit) {
+            waitForService(target);
         }
     }
 
@@ -930,6 +930,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     lws_retry_bo_t retry_policy{};
 
     // Service-thread-only fields.
+    // Each worker runs exactly one service loop, including all of its callbacks.
+    inline static thread_local const Impl* current_service = nullptr;
     lws* active_wsi = nullptr;
     std::string rx_buffer;
     bool sent_data_auth = false;
@@ -943,7 +945,6 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     bool connect_settled = false;
     Status connect_status;
     std::deque<std::string> tx_queue;
-    std::thread::id service_tid;
 
     std::function<void(const Reply&)> trading_reply_cb;
     std::function<void(const DataMessage&)> data_message_cb;
@@ -964,23 +965,25 @@ Client::Client(const Environment& environment, StreamConfig config)
     : impl_(std::make_shared<Impl>(environment, std::move(config))) {}
 
 Client::~Client() {
+    releaseImpl();
+}
+
+void Client::releaseImpl() noexcept {
     try {
         stop();
-    } catch (...) {
-        impl_.reset();
+    } catch (...) {  // NOLINT(bugprone-empty-catch): release the client even if the thread join failed.
     }
+    // Clear the wrapper before releasing captures that might call stop() on it.
+    impl_.reset();
 }
 
 Client::Client(Client&& other) noexcept = default;
 
 Client& Client::operator=(Client&& other) noexcept {
     if (this != &other) {
-        try {
-            stop();
-        } catch (...) {
-            impl_.reset();
-        }
-        impl_ = std::move(other.impl_);
+        std::shared_ptr<Impl> incoming = std::move(other.impl_);
+        releaseImpl();
+        impl_ = std::move(incoming);
     }
     return *this;
 }
@@ -1034,12 +1037,8 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
     if (!shared) {
         return {1, "WebSocket client was moved from"};
     }
-    // A caller holding the lifecycle lock can be joining this callback's thread.
-    {
-        const std::lock_guard<std::mutex> lock(shared->mutex);
-        if (std::this_thread::get_id() == shared->service_tid) {
-            return {1, "WebSocket client cannot start from its own callback"};
-        }
+    if (Impl::current_service == shared.get()) {
+        return {1, "WebSocket client cannot start from its own callback"};
     }
 
     // A failed handshake must finish its cleanup before a new start can reuse the state.
@@ -1080,7 +1079,6 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
             shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
-            shared->service_tid = shared->service_thread.get_id();
             shared->running = true;
             ++shared->generation;
         }
@@ -1105,35 +1103,30 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
         }
     }
     if (timed_out || !result.ok()) {
-        Impl::stopImpl(shared);
+        shared->stopImpl(true);
     }
     return result;
 }
 
 void Client::stop() {
-    // A callback may destroy the wrapper while stopImpl joins the service thread.
+    // Callbacks can stop each other's streams. Neither worker may wait for the other.
     const std::shared_ptr<Impl> shared = impl_;
-    Impl::stopImpl(shared);
+    if (shared) {
+        shared->stopImpl(Impl::current_service == nullptr);
+    }
 }
 
 void Client::wait() {
-    if (!impl_) {
+    const std::shared_ptr<Impl> shared = impl_;
+    if (!shared || Impl::current_service == shared.get()) {
         return;
     }
-    std::shared_ptr<Impl> shared = impl_;
     std::uint64_t generation = 0;
     {
-        std::unique_lock<std::mutex> lock(shared->mutex);
-        if (std::this_thread::get_id() == shared->service_tid) {
-            return;
-        }
+        const std::lock_guard<std::mutex> lock(shared->mutex);
         generation = shared->generation;
-        shared->cv.wait(lock, [&]() { return !shared->running || shared->generation != generation; });
     }
-    const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
-    if (shared->generation == generation && shared->service_thread.joinable()) {
-        shared->service_thread.join();
-    }
+    shared->waitForService(generation);
 }
 
 bool Client::isRunning() const {

@@ -276,10 +276,11 @@ public:
      */
     Status start();
 
-    /// Request graceful shutdown; joins the service thread unless called from inside a callback.
+    /// Request graceful shutdown and join the service thread. From any stream callback,
+    /// including another client's callback, only request shutdown to avoid mutual joins.
     void stop();
 
-    /// Block until the background service thread exits.
+    /// Wait for the current service thread to exit. Call from outside stream callbacks.
     void wait();
 
     /// Return true while the background service thread is active.
@@ -300,6 +301,7 @@ public:
 private:
     friend class Handler;
     Status startImpl(std::unique_lock<std::mutex> publication_lock);
+    void releaseImpl() noexcept;
 
     struct Impl;
     std::shared_ptr<Impl> impl_;

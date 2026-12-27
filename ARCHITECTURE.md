@@ -70,6 +70,7 @@ sequenceDiagram
 
 - **`Client`**: Holds a `std::shared_ptr<TransportPool>` with independent `HostPool` mutexes for Trading, Data, and Broker/Sandbox hosts. Each request acquires a `ScopedLease` under lock, executes HTTP I/O lock-free, discards broken connections on transport errors, and returns healthy keep-alive clients (up to 8 idle per host). `Client` is safe to share across threads and copy cheaply.
 - **`stream::Client`**: All libwebsockets calls (`lws_service`, `lws_callback_on_writable`, `lws_write`, `lws_context_destroy`) execute exclusively on the dedicated service thread. External threads enqueue outbound frames under `mutex` and wake the loop via mutex-guarded `lws_cancel_service`. User callbacks run unlocked, so calling `sendText()`, `subscribe()`, or `stop()` inside a callback never deadlocks.
+- **Stream shutdown**. A stream callback may request shutdown of its own client or another client. In either case, `stop()` returns without joining. Keep callback captures alive until the worker finishes. Call `stop()` or `wait()` from outside stream callbacks to wait for completion. Coordinate moves and destruction with other uses of the wrapper.
 - **OpenSSL lifetime & trust isolation**: One idle static LWS keeper context prevents libwebsockets 4.4+ from calling `OPENSSL_cleanup()` while REST clients remain active. `trustDefaultVerifyPathsOnly()` strips libwebsockets' relative `../share` CA directory so working-directory files cannot inject CAs.
 
 ## Verification layers

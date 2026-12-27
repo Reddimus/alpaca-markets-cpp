@@ -667,17 +667,23 @@ TEST(WebSocketLoopbackTest, StateChangeCallbacksAreStrictlyOrderedAndSingleThrea
     StreamConfig cfg;
     cfg.mode = StreamMode::MarketData;
     cfg.url = server.url("/v2/iex");
-    // Intentionally unsynchronized vector: TSan will flag any concurrent state callback invocation.
     std::vector<ConnectionState> observed_states;
+    std::thread::id callback_thread;
+    const std::thread::id caller = std::this_thread::get_id();
     std::mutex auth_mu;
     std::condition_variable auth_cv;
     bool authenticated = false;
 
     Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
+        const std::lock_guard<std::mutex> lock(auth_mu);
+        if (observed_states.empty()) {
+            callback_thread = std::this_thread::get_id();
+            EXPECT_NE(callback_thread, caller);
+        }
+        EXPECT_EQ(std::this_thread::get_id(), callback_thread);
         observed_states.push_back(st);
         if (st == ConnectionState::Authenticated) {
-            const std::lock_guard<std::mutex> lock(auth_mu);
             authenticated = true;
             auth_cv.notify_all();
         }
@@ -799,6 +805,56 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
         client = std::move(state->client);
     }
     EXPECT_EQ(client, nullptr);
+}
+
+TEST(WebSocketLoopbackTest, DisconnectingCallbacksCanStopEachOther) {
+    LoopbackWsServer server({}, nullptr);
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = server.url();
+    cfg.auto_authenticate = false;
+    std::atomic<int> stops{0};
+    Client first(env, cfg);
+    Client second(env, cfg);
+    ASSERT_TRUE(first.start().ok());
+    ASSERT_TRUE(second.start().ok());
+    first.onStateChange([&](ConnectionState state) {
+        if (state == ConnectionState::Disconnecting) {
+            second.stop();
+            ++stops;
+        }
+    });
+    second.onStateChange([&](ConnectionState state) {
+        if (state == ConnectionState::Disconnecting) {
+            first.stop();
+            ++stops;
+        }
+    });
+
+    first.stop();
+    second.wait();
+    EXPECT_EQ(stops.load(), 2);
+    EXPECT_FALSE(first.isRunning());
+    EXPECT_FALSE(second.isRunning());
+}
+
+TEST(WebSocketLoopbackTest, ReleasingOldCallbackCannotStopMoveReplacement) {
+    LoopbackWsServer server({}, nullptr);
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = server.url();
+    cfg.auto_authenticate = false;
+    Client destination(env, cfg);
+    Client source(env, cfg);
+    ASSERT_TRUE(source.start().ok());
+    struct StopOnRelease {
+        Client& client;
+        ~StopOnRelease() { client.stop(); }
+    };
+    destination.onError([guard = std::make_shared<StopOnRelease>(destination)](const Status&) {});
+    destination = std::move(source);
+    EXPECT_TRUE(destination.isRunning());
+    EXPECT_FALSE(source.isRunning());
 }
 
 TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {
