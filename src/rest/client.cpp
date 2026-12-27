@@ -151,6 +151,15 @@ httplib::Params buildTimeRangeParams(const std::string& start, const std::string
     return params;
 }
 
+bool hasInvalidHeaderChars(std::string_view value) noexcept {
+    for (const unsigned char c : value) {
+        if (c == '\r' || c == '\n' || c == '\0' || (c < 0x20U && c != '\t') || c == 0x7FU) {
+            return true;
+        }
+    }
+    return false;
+}
+
 httplib::Headers makeHeaders(const Environment& environment) {
     return {
         {"APCA-API-KEY-ID", environment.getAPIKeyID()},
@@ -248,7 +257,10 @@ struct Client::TransportPool {
         std::unique_ptr<ConfiguredClient> client_;
     };
 
-    explicit TransportPool(const Environment& env) : environment(env), headers(makeHeaders(env)) {
+    explicit TransportPool(const Environment& env)
+        : environment(env),
+          invalid_credentials(hasInvalidHeaderChars(env.getAPIKeyID()) || hasInvalidHeaderChars(env.getAPISecretKey())),
+          headers(invalid_credentials ? httplib::Headers{} : makeHeaders(env)) {
         trading.base_url = env.getTradingBaseURL();
         trading.idle.reserve(kMaxIdleClientsPerHost);
         data.base_url = env.getDataBaseURL();
@@ -303,6 +315,9 @@ struct Client::TransportPool {
     }
 
     Expected<httplib::Response> sendGet(HostKind host, const std::string& path) {
+        if (invalid_credentials) {
+            return std::unexpected<Status>(Status(1, "Invalid API credentials: control characters are not allowed"));
+        }
         ScopedLease lease = acquire(host);
         const RetryConfig& retry = environment.getRetryConfig();
         const int retries = std::clamp(retry.max_retries, 0, 100);
@@ -342,6 +357,9 @@ struct Client::TransportPool {
                                      const std::string& body = "") {
         if (method == HttpMethod::Get) {
             return sendGet(host, path);
+        }
+        if (invalid_credentials) {
+            return std::unexpected<Status>(Status(1, "Invalid API credentials: control characters are not allowed"));
         }
         ScopedLease lease = acquire(host);
         lease.get().beginAttempt();
@@ -462,6 +480,7 @@ struct Client::TransportPool {
     }
 
     Environment environment;
+    bool invalid_credentials = false;
     httplib::Headers headers;
     HostPool trading;
     HostPool data;

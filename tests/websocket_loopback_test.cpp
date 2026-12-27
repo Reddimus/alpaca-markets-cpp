@@ -18,6 +18,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -744,10 +745,13 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
         std::mutex mu;
         std::condition_variable cv;
         bool ready_to_destroy = false;
-        bool destroyed_in_callback = false;
+        std::promise<void> destroyed;
         std::unique_ptr<Client> client;
+        std::unique_ptr<Client> backup;
     };
     const std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
+    state->backup = std::make_unique<Client>(env, cfg);
+    ASSERT_TRUE(state->backup->start().ok());
     std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
     std::shared_ptr<int> pending = std::make_shared<int>(0);
     client->onTradingReply([pending](const Reply&) { ADD_FAILURE() << "Reply after destruction"; });
@@ -759,11 +763,21 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
             state->cv.wait(lock, [&]() { return state->ready_to_destroy; });
             to_destroy = std::move(state->client);
         }
+        // Retiring another worker from this thread's destructor must not join this thread.
+        struct DestroyAndSignal {
+            std::shared_ptr<SharedState> shared;
+            std::unique_ptr<Client> backup;
+            ~DestroyAndSignal() noexcept {
+                backup.reset();
+                if (shared) {
+                    shared->destroyed.set_value();
+                }
+            }
+        };
+        thread_local DestroyAndSignal cleanup{state, std::move(state->backup)};
         to_destroy.reset();
         EXPECT_TRUE(handlers.expired());
-        const std::lock_guard<std::mutex> lock(state->mu);
-        state->destroyed_in_callback = true;
-        state->cv.notify_all();
+        (void)cleanup;
     });
     pending.reset();
 
@@ -779,9 +793,9 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
     state->cv.notify_all();
     ASSERT_TRUE(sent);
 
+    EXPECT_EQ(state->destroyed.get_future().wait_for(std::chrono::seconds{5}), std::future_status::ready);
     {
-        std::unique_lock<std::mutex> lock(state->mu);
-        EXPECT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() { return state->destroyed_in_callback; }));
+        const std::lock_guard<std::mutex> lock(state->mu);
         // Reclaim the client on timeout so its callbacks cannot keep state alive.
         client = std::move(state->client);
     }

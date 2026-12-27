@@ -1,3 +1,4 @@
+#include <alpaca/markets/client.hpp>
 #include <alpaca/markets/rest/config.hpp>
 
 #include <gtest/gtest.h>
@@ -221,4 +222,27 @@ TEST(EnvironmentConfigTest, EmptyEnvironmentVariablesAreTreatedAsUnset) {
     EXPECT_EQ(env.getAPIKeyID(), "fb-key");
     EXPECT_EQ(env.getAPISecretKey(), "fb-sec");
     EXPECT_EQ(env.getTradingBaseURL(), kTradingBaseURLPaper);
+}
+
+TEST(EnvironmentConfigTest, RejectsControlCharsInCredentialsBeforeNetworkIO) {
+    for (const std::string& bad_key :
+         {std::string("k\r\nX-Injected: 1"), std::string("k\n"), std::string("k\0x", 3), std::string("k\x7f")}) {
+        Environment env;
+        env.setCredentials(bad_key, "valid-secret");
+        env.setTradingBaseURL("http://127.0.0.1:1");
+        const Client client(env);
+        const Expected<Account> res = client.v2().getAccount();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_NE(res.error().getMessage().find("control characters"), std::string::npos);
+    }
+    for (const std::string& bad_secret :
+         {std::string("s\r\nX-Injected: 1"), std::string("s\r"), std::string("s\0x", 3), std::string("s\x01")}) {
+        Environment env;
+        env.setCredentials("valid-key", bad_secret);
+        env.setTradingBaseURL("http://127.0.0.1:1");
+        const Client client(env);
+        const Expected<Account> res = client.v2().getAccount();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_NE(res.error().getMessage().find("control characters"), std::string::npos);
+    }
 }

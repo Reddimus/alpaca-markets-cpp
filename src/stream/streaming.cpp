@@ -425,7 +425,7 @@ Expected<std::vector<DataMessage>> parseDataMessages(std::string_view payload) {
     return messages;
 }
 
-struct Client::Impl : std::enable_shared_from_this<Impl> {
+struct Client::Impl {
     Impl(Environment env_in, StreamConfig cfg_in) : env(std::move(env_in)), config(std::move(cfg_in)) {
         protocols[0] = lws_protocols{"alpaca-ws", &Impl::lwsCallback, 0, 65536, 0, nullptr, 0};
         protocols[1] = lws_protocols{nullptr, nullptr, 0, 0, 0, nullptr, 0};
@@ -913,36 +913,56 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         setState(ConnectionState::Disconnected);
     }
 
-    // A callback cannot join a worker it just stopped. Keep its handle until
-    // the worker releases the client, and join outstanding workers at exit.
+    // Thread-local destructors can retire other clients after the worker has
+    // released its Impl. Only join a retired worker once those destructors finish.
+    struct ThreadExitSignal {
+        std::shared_ptr<std::atomic<bool>> finished;
+        ~ThreadExitSignal() noexcept {
+            if (finished) {
+                finished->store(true, std::memory_order_release);
+            }
+        }
+    };
+
     struct RetiredServices {
         struct Entry {
-            std::weak_ptr<Impl> owner;
+            std::shared_ptr<std::atomic<bool>> finished;
             std::thread worker;
         };
         std::mutex mutex;
         std::vector<Entry> entries;
 
         void adopt(Impl& client) {
-            reap(false);
+            (void)reap(false);
             const std::lock_guard<std::mutex> lock(mutex);
-            entries.emplace_back(client.weak_from_this(), std::move(client.service_thread));
+            entries.emplace_back(std::move(client.thread_finished), std::move(client.service_thread));
         }
 
-        ~RetiredServices() { reap(true); }
+        ~RetiredServices() {
+            while (reap(true)) {
+            }
+        }
 
-        void reap(bool all) {
+        bool reap(bool all) {
+            bool joined_any = false;
             std::unique_lock<std::mutex> lock(mutex);
             for (;;) {
-                const auto ready = std::find_if(entries.begin(), entries.end(),
-                                                [all](const Entry& entry) { return all || entry.owner.expired(); });
+                const auto ready = std::find_if(entries.begin(), entries.end(), [all](const Entry& entry) {
+                    return all || (entry.worker.get_id() != std::this_thread::get_id() &&
+                                   (!entry.finished || entry.finished->load(std::memory_order_acquire)));
+                });
                 if (ready == entries.end()) {
-                    return;
+                    return joined_any;
                 }
                 std::thread worker = std::move(ready->worker);
                 entries.erase(ready);
                 lock.unlock();
-                worker.join();
+                if (worker.get_id() == std::this_thread::get_id()) {
+                    worker.detach();
+                } else {
+                    worker.join();
+                    joined_any = true;
+                }
                 lock.lock();
             }
         }
@@ -1008,6 +1028,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     std::mutex start_mutex;
     std::mutex lifecycle_mutex;
     std::uint64_t generation = 0;
+    std::shared_ptr<std::atomic<bool>> thread_finished;
     std::thread service_thread;
 };
 
@@ -1136,7 +1157,15 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
             shared->cleanseTxQueueLocked();
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
-            shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
+            const std::shared_ptr<std::atomic<bool>> finished = std::make_shared<std::atomic<bool>>(false);
+            shared->thread_finished = finished;
+            shared->service_thread = std::thread([shared, url = *parsed, thread_exit = finished]() mutable {
+                Impl::on_service_thread = true;
+                thread_local Impl::ThreadExitSignal exit_signal;
+                exit_signal.finished = std::move(thread_exit);
+                shared->serviceLoop(url);
+                shared.reset();
+            });
             shared->running = true;
             ++shared->generation;
         }

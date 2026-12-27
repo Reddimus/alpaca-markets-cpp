@@ -12,10 +12,10 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
   - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
-  - Defer joining workers destroyed from a stream callback and finish joining them before process exit.
+  - Defer joining workers retired from stream callbacks until their thread-local destructors finish, including when a destructor closes another stream.
   - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
   - Serialize shutdown with worker launch so a concurrent start cannot lose cancellation. Keep `wait()` and failed handshake cleanup tied to the original worker.
-  - Allow two stream callbacks to stop each other without waiting on each other's threads. Release outgoing callbacks before installing a replacement stream during move assignment.
+  - Allow two stream callbacks to stop each other without waiting on each other's threads. Release pending callbacks before installing a replacement stream during move assignment.
   - Skip further delivery of a frame after a callback stops the stream. Release replaced callbacks outside the client lock and cancel pending callbacks on destruction.
   - Avoid waiting on another stream from a callback. Cap the initial handshake timeout at 65,535 seconds to prevent large durations from overflowing.
   - Zeroize outbound WebSocket frame buffers and queued payloads with `OPENSSL_cleanse`, and reject empty port delimiters (`wss://host:/path`) in `parseWebSocketUrl()`.
@@ -24,6 +24,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Prevent automatic resubmission of a write when TLS closes without an HTTP response. Count a stale-connection retry against the configured GET retry limit, including `noRetries()`.
   - Allow one reconnect for a stale socket within the GET retry budget, including a new connection reused after a 503. Read timeouts, oversized payloads and TLS verification failures do not trigger a reconnect.
   - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
+  - Reject control characters (`\r`, `\n`, `\0`, C0 controls except `\t`, and `0x7F`) in `APCA-API-KEY-ID` and `APCA-API-SECRET-KEY` credentials before sending REST requests.
 - **Environment configuration & secret zeroization (`Environment`):**
   - Update auto-derived `trading_stream_url_` when `setTradingBaseURL()` changes the REST host unless `setTradingStreamURL()` or a stream environment variable explicitly configured it.
   - Treat empty POSIX environment variables (`""`) as unset so `APCA_*` fallbacks and the Paper Trading default URL apply consistently with Windows.

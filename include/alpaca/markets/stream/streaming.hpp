@@ -240,8 +240,9 @@ struct StreamConfig {
  * Manages a dedicated background service thread, bounded incoming frame reassembly,
  * automatic authentication/subscription, and safe shutdown from any thread (including callbacks).
  * Destruction and move assignment cancel pending callbacks. A callback already running
- * keeps its captures until it returns and must not use a destroyed client. Coordinate
- * moves and destruction with other users of the client object.
+ * keeps its captures until it returns. Neither that callback nor its capture destructors
+ * should use a destroyed or reassigned client. Coordinate moves and destruction with
+ * other users of the client object.
  */
 class Client {
 public:
