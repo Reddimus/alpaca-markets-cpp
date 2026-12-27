@@ -149,6 +149,8 @@ Tests, examples, CLI, benchmarks, and fuzzers default to `OFF` when embedded.
 
 ## Build, test, and verification commands
 
+[Build and test from source on Windows 11 or Ubuntu under WSL 2](CONTRIBUTING.md#windows-11-and-ubuntu-on-wsl).
+
 ```sh
 # Ubuntu 24.04 (install CMake 3.31+ from Kitware's APT repo or official binaries; Ubuntu's default apt cmake is 3.28)
 sudo apt install build-essential ninja-build pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev clang-format-18

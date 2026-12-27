@@ -2,6 +2,40 @@
 
 Thank you for contributing to **alpaca-markets-cpp**. See [README.md](README.md) for platform dependencies and [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries.
 
+## Windows 11 and Ubuntu on WSL
+
+Run these commands from the repository root. Each platform needs its own build directory.
+
+### Windows 11 or later (x64)
+
+Install Visual Studio 2022 17.8+ with **Desktop development with C++**, Git, Python 3,
+Ninja and CMake 3.31+. In an x64 Developer PowerShell, set `VCPKG_ROOT` to a
+[bootstrapped vcpkg checkout](https://learn.microsoft.com/vcpkg/get_started/get-started).
+CMake installs dependencies from `vcpkg.json` on the first configure.
+
+```powershell
+cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
+  -DVCPKG_TARGET_TRIPLET=x64-windows -DALPACA_MARKETS_BUILD_CLI=ON
+cmake --build build-windows --parallel 4
+ctest --test-dir build-windows --output-on-failure
+```
+
+### Ubuntu on WSL 2
+
+Clone with Linux Git under `~/src` and use Ubuntu's compiler and CMake 3.31+.
+Ubuntu 26.04 includes a suitable CMake. On 24.04, run `pipx install cmake` after installing
+the packages below, then `export PATH="$HOME/.local/bin:$PATH"` before configuring.
+
+```bash
+sudo apt update
+sudo apt install build-essential git cmake ninja-build pkg-config python3 pipx \
+  libssl-dev zlib1g-dev libwebsockets-dev libbrotli-dev
+cmake -S . -B build-wsl -G Ninja -DCMAKE_BUILD_TYPE=Release -DALPACA_MARKETS_BUILD_CLI=ON
+cmake --build build-wsl --parallel 4
+ctest --test-dir build-wsl --output-on-failure
+```
+
 ## Local developer workflow
 
 ```sh

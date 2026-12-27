@@ -908,16 +908,17 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         bool on_service_thread = false;
         {
             const std::lock_guard<std::mutex> lock(shared->mutex);
-            shared->stop_requested = true;
             on_service_thread = (std::this_thread::get_id() == shared->service_tid);
         }
-        shared->cancelService();
-
         if (on_service_thread) {
+            // A caller holding lifecycle_mutex may already be joining this callback.
+            shared->requestStopInternal();
             return;
         }
 
+        // Publish cancellation after any concurrent launch has reset stop_requested.
         const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
+        shared->requestStopInternal();
         if (shared->service_thread.joinable()) {
             shared->service_thread.join();
         }
@@ -953,7 +954,9 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     std::mutex cancel_mutex;
     lws_context* cancel_context = nullptr;
 
+    std::mutex start_mutex;
     std::mutex lifecycle_mutex;
+    std::uint64_t generation = 0;
     std::thread service_thread;
 };
 
@@ -1023,6 +1026,10 @@ void Client::onError(std::function<void(const Status&)> callback) {
 }
 
 Status Client::start() {
+    return startImpl({});
+}
+
+Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
     std::shared_ptr<Impl> shared = impl_;
     if (!shared) {
         return {1, "WebSocket client was moved from"};
@@ -1033,6 +1040,12 @@ Status Client::start() {
         if (std::this_thread::get_id() == shared->service_tid) {
             return {1, "WebSocket client cannot start from its own callback"};
         }
+    }
+
+    // A failed handshake must finish its cleanup before a new start can reuse the state.
+    const std::unique_lock<std::mutex> start_lock(shared->start_mutex, std::try_to_lock);
+    if (!start_lock.owns_lock()) {
+        return {1, "WebSocket client is already starting"};
     }
 
     const std::string target_url = !shared->config.url.empty() ? shared->config.url
@@ -1060,7 +1073,6 @@ Status Client::start() {
         }
         {
             const std::lock_guard<std::mutex> lock(shared->mutex);
-            shared->running = true;
             shared->stop_requested = false;
             shared->connect_settled = false;
             shared->connect_status = Status();
@@ -1069,7 +1081,12 @@ Status Client::start() {
             shared->rx_buffer.clear();
             shared->service_thread = std::thread([shared, url = *parsed]() { shared->serviceLoop(url); });
             shared->service_tid = shared->service_thread.get_id();
+            shared->running = true;
+            ++shared->generation;
         }
+    }
+    if (publication_lock.owns_lock()) {
+        publication_lock.unlock();
     }
 
     const std::chrono::seconds timeout = shared->config.connect_timeout > std::chrono::seconds::zero()
@@ -1104,15 +1121,17 @@ void Client::wait() {
         return;
     }
     std::shared_ptr<Impl> shared = impl_;
+    std::uint64_t generation = 0;
     {
         std::unique_lock<std::mutex> lock(shared->mutex);
         if (std::this_thread::get_id() == shared->service_tid) {
             return;
         }
-        shared->cv.wait(lock, [&shared]() { return !shared->running; });
+        generation = shared->generation;
+        shared->cv.wait(lock, [&]() { return !shared->running || shared->generation != generation; });
     }
     const std::lock_guard<std::mutex> life_lock(shared->lifecycle_mutex);
-    if (shared->service_thread.joinable()) {
+    if (shared->generation == generation && shared->service_thread.joinable()) {
         shared->service_thread.join();
     }
 }
@@ -1194,12 +1213,13 @@ Status Handler::run(Environment& env) {
         }
     });
 
-    {
-        const std::lock_guard<std::mutex> lock(client_mutex_);
-        active_client_ = client;
+    // Make the client visible to stop() only once its worker exists, before waiting for the handshake.
+    std::unique_lock<std::mutex> publication_lock(client_mutex_);
+    if (active_client_) {
+        return {1, "WebSocket handler is already running"};
     }
-
-    Status start_status = client->start();
+    active_client_ = client;
+    Status start_status = client->startImpl(std::move(publication_lock));
     if (!start_status.ok()) {
         const std::lock_guard<std::mutex> lock(client_mutex_);
         active_client_.reset();

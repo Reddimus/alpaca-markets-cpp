@@ -298,6 +298,9 @@ public:
     Status unsubscribe(const DataStreamSubscription& subscription);
 
 private:
+    friend class Handler;
+    Status startImpl(std::unique_lock<std::mutex> publication_lock);
+
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
