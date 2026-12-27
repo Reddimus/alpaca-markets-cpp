@@ -1035,5 +1035,54 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideDisconnectedCallbackDuringStop
     EXPECT_EQ(client, nullptr);
 }
 
+TEST(WebSocketLoopbackTest, ThrowingStateAndErrorCallbacksFailCleanlyWithoutTerminating) {
+    LoopbackWsServer server({}, nullptr);
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = server.url("/stream");
+    cfg.auto_authenticate = false;
+    cfg.connect_timeout = std::chrono::seconds{5};
+
+    Client client(env, cfg);
+
+    // Subcase 1: Connecting callback throws; error callback records it.
+    std::atomic<int> errors{0};
+    client.onError([&](const Status&) { errors.fetch_add(1, std::memory_order_acq_rel); });
+    client.onStateChange([](ConnectionState st) {
+        if (st == ConnectionState::Connecting) {
+            throw std::runtime_error("connecting callback boom");
+        }
+    });
+    const Status connecting_status = client.start();
+    EXPECT_FALSE(connecting_status.ok());
+    EXPECT_NE(connecting_status.getMessage().find("connecting callback boom"), std::string::npos)
+        << connecting_status.getMessage();
+    EXPECT_GE(errors.load(std::memory_order_acquire), 1);
+    EXPECT_FALSE(client.isRunning());
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+
+    // Subcase 2: Connected callback throws AND error callback throws; no terminate or recursion.
+    client.onError([](const Status&) { throw std::runtime_error("error callback boom"); });
+    client.onStateChange([](ConnectionState st) {
+        if (st == ConnectionState::Connected) {
+            throw std::runtime_error("connected callback boom");
+        }
+    });
+    const Status connected_status = client.start();
+    EXPECT_FALSE(connected_status.ok());
+    EXPECT_NE(connected_status.getMessage().find("connected callback boom"), std::string::npos)
+        << connected_status.getMessage();
+    EXPECT_FALSE(client.isRunning());
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+
+    // Subcase 3: Client remains reusable with non-throwing callbacks.
+    client.onError(nullptr);
+    client.onStateChange(nullptr);
+    ASSERT_TRUE(client.start().ok());
+    client.stop();
+    EXPECT_FALSE(client.isRunning());
+    EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
 }  // namespace
 }  // namespace alpaca::markets::stream

@@ -529,7 +529,8 @@ struct Client::Impl {
     }
 
     template <typename Arg, typename Value>
-    void dispatch(const Callback<Arg>& slot, const Value& value) {
+    void dispatch(const Callback<Arg>& slot, const Value& value, bool allow_error_callback = true,
+                  bool settle_on_throw = true) noexcept {
         Callback<Arg> cb;
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -539,11 +540,21 @@ struct Client::Impl {
             cb = slot;
         }
         if (cb) {
-            (*cb)(value);
+            try {
+                (*cb)(value);
+            } catch (const std::exception& ex) {
+                if (settle_on_throw) {
+                    handleCallbackException(ex.what(), allow_error_callback);
+                }
+            } catch (...) {
+                if (settle_on_throw) {
+                    handleCallbackException(nullptr, allow_error_callback);
+                }
+            }
         }
     }
 
-    void setState(ConnectionState next) {
+    void setState(ConnectionState next) noexcept {
         Callback<ConnectionState> cb;
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -555,13 +566,43 @@ struct Client::Impl {
             cb = callbacks.state;
         }
         if (cb) {
-            (*cb)(next);
+            try {
+                (*cb)(next);
+            } catch (const std::exception& ex) {
+                handleCallbackException(ex.what(), true);
+            } catch (...) {
+                handleCallbackException(nullptr, true);
+            }
         }
     }
 
-    void emitError(const Status& err) { dispatch(callbacks.error, err); }
+    void emitError(const Status& err) noexcept { dispatch(callbacks.error, err, false); }
 
-    void settleConnect(Status status) {
+    void handleCallbackException(const char* detail, bool emit_error_callback) noexcept {
+        try {
+            const Status err(1, detail != nullptr && detail[0] != '\0'
+                                    ? std::string("WebSocket callback threw exception: ") + detail
+                                    : std::string("WebSocket callback threw unknown exception"));
+            if (emit_error_callback) {
+                dispatch(callbacks.error, err, false, false);
+            }
+            settleConnect(err);
+            requestStopInternal();
+        } catch (...) {  // NOLINT(bugprone-empty-catch): never propagate from exception containment
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (!connect_settled) {
+                    connect_status = std::move(fallback_callback_error);
+                    connect_settled = true;
+                    cv.notify_all();
+                }
+                stop_requested = true;
+            }
+            cancelService();
+        }
+    }
+
+    void settleConnect(Status status) noexcept {
         const std::lock_guard<std::mutex> lock(mutex);
         if (!connect_settled) {
             connect_status = std::move(status);
@@ -570,7 +611,7 @@ struct Client::Impl {
         }
     }
 
-    void cancelService() {
+    void cancelService() noexcept {
         const std::lock_guard<std::mutex> lock(cancel_mutex);
         if (cancel_context != nullptr) {
             lws_cancel_service(cancel_context);
@@ -680,7 +721,7 @@ struct Client::Impl {
         }
     }
 
-    void requestStopInternal() {
+    void requestStopInternal() noexcept {
         {
             const std::lock_guard<std::mutex> lock(mutex);
             stop_requested = true;
@@ -709,245 +750,269 @@ struct Client::Impl {
             return 0;
         }
 
-        switch (reason) {
-            case LWS_CALLBACK_CLIENT_ESTABLISHED: {
-                bool stopping = false;
-                {
-                    const std::lock_guard<std::mutex> lock(self->mutex);
-                    stopping = self->stop_requested;
-                }
-                if (stopping) {
-                    self->settleConnect(Status(1, "WebSocket client stopped while connecting"));
-                    return -1;
-                }
-                self->active_wsi = wsi;
-                self->setState(ConnectionState::Connected);
-                self->settleConnect(Status());
-                if (self->config.mode == StreamMode::TradingUpdates && self->config.auto_authenticate) {
-                    const MessageGenerator gen;
-                    self->enqueueTextFromService(
-                        gen.authentication(self->env.getAPIKeyID(), self->env.getAPISecretKey()));
-                }
-                bool has_tx = false;
-                {
-                    const std::lock_guard<std::mutex> lock(self->mutex);
-                    has_tx = !self->tx_queue.empty();
-                }
-                if (has_tx) {
-                    lws_callback_on_writable(wsi);
-                }
-                return 0;
-            }
-            case LWS_CALLBACK_CLIENT_CONNECTION_ERROR: {
-                const std::string detail =
-                    (in != nullptr && len > 0) ? std::string(static_cast<const char*>(in), len) : "connection error";
-                const Status err(1, "WebSocket connection failed: " + detail);
-                self->active_wsi = nullptr;
-                self->emitError(err);
-                self->settleConnect(err);
-                self->requestStopInternal();
-                return -1;
-            }
-            case LWS_CALLBACK_CLIENT_RECEIVE: {
-                const std::size_t max_bytes =
-                    self->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : self->config.max_frame_bytes;
-                if (len > max_bytes || self->rx_buffer.size() > max_bytes - len) {
-                    self->rx_buffer.clear();
-                    self->rx_buffer.shrink_to_fit();
-                    const Status err(1, "Incoming WebSocket frame exceeded max_frame_bytes");
-                    self->emitError(err);
-                    self->requestStopInternal();
-                    return -1;
-                }
-                if (in != nullptr && len > 0) {
-                    self->rx_buffer.append(static_cast<const char*>(in), len);
-                }
-                if (lws_is_final_fragment(wsi) != 0 && lws_remaining_packet_payload(wsi) == 0) {
-                    const std::string completed = std::move(self->rx_buffer);
-                    self->rx_buffer.clear();
-                    self->handleFrame(completed);
+        try {
+            switch (reason) {
+                case LWS_CALLBACK_CLIENT_ESTABLISHED: {
                     bool stopping = false;
                     {
                         const std::lock_guard<std::mutex> lock(self->mutex);
                         stopping = self->stop_requested;
                     }
                     if (stopping) {
+                        self->settleConnect(Status(1, "WebSocket client stopped while connecting"));
                         return -1;
                     }
-                }
-                return 0;
-            }
-            case LWS_CALLBACK_CLIENT_WRITEABLE: {
-                std::string next_msg;
-                bool more = false;
-                bool stopping = false;
-                {
-                    const std::lock_guard<std::mutex> lock(self->mutex);
-                    stopping = self->stop_requested;
-                    if (!stopping && !self->tx_queue.empty()) {
-                        next_msg = std::move(self->tx_queue.front());
-                        self->tx_queue.pop_front();
-                        more = !self->tx_queue.empty();
+                    self->active_wsi = wsi;
+                    self->setState(ConnectionState::Connected);
+                    self->settleConnect(Status());
+                    bool stopped_after_connect = false;
+                    {
+                        const std::lock_guard<std::mutex> lock(self->mutex);
+                        stopped_after_connect = self->stop_requested;
                     }
-                }
-                if (stopping) {
-                    return -1;
-                }
-                if (!next_msg.empty()) {
-                    std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
-                    std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
-                    const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
-                    const std::size_t expected = next_msg.size();
-                    OPENSSL_cleanse(wire.data(), wire.size());
-                    cleanseText(next_msg);
-                    if (written < 0 || static_cast<std::size_t>(written) < expected) {
-                        const Status err(1, "WebSocket write failed");
-                        self->emitError(err);
-                        self->requestStopInternal();
+                    if (stopped_after_connect) {
                         return -1;
                     }
-                }
-                if (more) {
-                    lws_callback_on_writable(wsi);
-                }
-                return 0;
-            }
-            case LWS_CALLBACK_CLIENT_CLOSED: {
-                self->active_wsi = nullptr;
-                self->settleConnect(Status(1, "WebSocket closed before handshake completed"));
-                self->requestStopInternal();
-                return 0;
-            }
-            case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
-                if (self->active_wsi != nullptr) {
+                    if (self->config.mode == StreamMode::TradingUpdates && self->config.auto_authenticate) {
+                        const MessageGenerator gen;
+                        self->enqueueTextFromService(
+                            gen.authentication(self->env.getAPIKeyID(), self->env.getAPISecretKey()));
+                    }
                     bool has_tx = false;
                     {
                         const std::lock_guard<std::mutex> lock(self->mutex);
                         has_tx = !self->tx_queue.empty();
                     }
                     if (has_tx) {
-                        lws_callback_on_writable(self->active_wsi);
+                        lws_callback_on_writable(wsi);
                     }
+                    return 0;
                 }
-                return 0;
+                case LWS_CALLBACK_CLIENT_CONNECTION_ERROR: {
+                    const std::string detail = (in != nullptr && len > 0)
+                                                   ? std::string(static_cast<const char*>(in), len)
+                                                   : "connection error";
+                    const Status err(1, "WebSocket connection failed: " + detail);
+                    self->active_wsi = nullptr;
+                    self->emitError(err);
+                    self->settleConnect(err);
+                    self->requestStopInternal();
+                    return -1;
+                }
+                case LWS_CALLBACK_CLIENT_RECEIVE: {
+                    const std::size_t max_bytes =
+                        self->config.max_frame_bytes == 0 ? kDefaultMaxFrameBytes : self->config.max_frame_bytes;
+                    if (len > max_bytes || self->rx_buffer.size() > max_bytes - len) {
+                        self->rx_buffer.clear();
+                        self->rx_buffer.shrink_to_fit();
+                        const Status err(1, "Incoming WebSocket frame exceeded max_frame_bytes");
+                        self->emitError(err);
+                        self->requestStopInternal();
+                        return -1;
+                    }
+                    if (in != nullptr && len > 0) {
+                        self->rx_buffer.append(static_cast<const char*>(in), len);
+                    }
+                    if (lws_is_final_fragment(wsi) != 0 && lws_remaining_packet_payload(wsi) == 0) {
+                        const std::string completed = std::move(self->rx_buffer);
+                        self->rx_buffer.clear();
+                        self->handleFrame(completed);
+                        bool stopping = false;
+                        {
+                            const std::lock_guard<std::mutex> lock(self->mutex);
+                            stopping = self->stop_requested;
+                        }
+                        if (stopping) {
+                            return -1;
+                        }
+                    }
+                    return 0;
+                }
+                case LWS_CALLBACK_CLIENT_WRITEABLE: {
+                    std::string next_msg;
+                    bool more = false;
+                    bool stopping = false;
+                    {
+                        const std::lock_guard<std::mutex> lock(self->mutex);
+                        stopping = self->stop_requested;
+                        if (!stopping && !self->tx_queue.empty()) {
+                            next_msg = std::move(self->tx_queue.front());
+                            self->tx_queue.pop_front();
+                            more = !self->tx_queue.empty();
+                        }
+                    }
+                    if (stopping) {
+                        return -1;
+                    }
+                    if (!next_msg.empty()) {
+                        std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
+                        std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
+                        const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
+                        const std::size_t expected = next_msg.size();
+                        OPENSSL_cleanse(wire.data(), wire.size());
+                        cleanseText(next_msg);
+                        if (written < 0 || static_cast<std::size_t>(written) < expected) {
+                            const Status err(1, "WebSocket write failed");
+                            self->emitError(err);
+                            self->requestStopInternal();
+                            return -1;
+                        }
+                    }
+                    if (more) {
+                        lws_callback_on_writable(wsi);
+                    }
+                    return 0;
+                }
+                case LWS_CALLBACK_CLIENT_CLOSED: {
+                    self->active_wsi = nullptr;
+                    self->settleConnect(Status(1, "WebSocket closed before handshake completed"));
+                    self->requestStopInternal();
+                    return 0;
+                }
+                case LWS_CALLBACK_EVENT_WAIT_CANCELLED: {
+                    if (self->active_wsi != nullptr) {
+                        bool has_tx = false;
+                        {
+                            const std::lock_guard<std::mutex> lock(self->mutex);
+                            has_tx = !self->tx_queue.empty();
+                        }
+                        if (has_tx) {
+                            lws_callback_on_writable(self->active_wsi);
+                        }
+                    }
+                    return 0;
+                }
+                default:
+                    return 0;
             }
-            default:
-                return 0;
+        } catch (const std::exception& ex) {
+            self->handleCallbackException(ex.what(), true);
+            return -1;
+        } catch (...) {
+            self->handleCallbackException(nullptr, true);
+            return -1;
         }
     }
 
-    void serviceLoop(const ParsedWebSocketUrl& parsed) {
-        on_service_thread = true;
-        // Register library cleanup before callbacks can retire a worker.
-        keepOpenSslInitialized();
-        (void)retiredServices();
-        bool already_stopped = false;
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            already_stopped = stop_requested;
-        }
-        if (already_stopped) {
-            finishService();
-            return;
-        }
-
-        setState(ConnectionState::Connecting);
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            already_stopped = stop_requested;
-        }
-        if (already_stopped) {
-            setState(ConnectionState::Disconnecting);
-            finishService();
-            return;
-        }
-
-        lws_context_creation_info info{};
-        info.port = CONTEXT_PORT_NO_LISTEN;
-        info.protocols = protocols.data();
-        info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-        info.retry_and_idle_policy = &retry_policy;
-        info.user = this;
-
-        lws_context* ctx = lws_create_context(&info);
-        if (ctx == nullptr) {
-            const Status err(1, "Failed to create libwebsockets context");
-            emitError(err);
-            settleConnect(err);
-            finishService();
-            return;
-        }
-        {
-            const std::lock_guard<std::mutex> lock(cancel_mutex);
-            cancel_context = ctx;
-        }
-
-        const std::string header_host =
-            parsed.host.find(':') != std::string::npos ? ("[" + parsed.host + "]") : parsed.host;
-        const bool default_port = (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80);
-        const std::string host_header = default_port ? header_host : (header_host + ":" + std::to_string(parsed.port));
-
-        lws_client_connect_info ccinfo{};
-        ccinfo.context = ctx;
-        ccinfo.address = parsed.host.c_str();
-        ccinfo.port = static_cast<int>(parsed.port);
-        ccinfo.path = parsed.path.c_str();
-        ccinfo.host = host_header.c_str();
-        ccinfo.origin = host_header.c_str();
-        ccinfo.local_protocol_name = "alpaca-ws";
-        ccinfo.protocol = nullptr;
-        ccinfo.ssl_connection = parsed.use_tls ? LCCSCF_USE_SSL : 0;
-        ccinfo.userdata = this;
-
-        if (lws_client_connect_via_info(&ccinfo) == nullptr) {
-            const Status err(1, "Failed to initiate WebSocket connection");
-            emitError(err);
-            settleConnect(err);
-            {
-                const std::lock_guard<std::mutex> lock(cancel_mutex);
-                cancel_context = nullptr;
-            }
-            lws_context_destroy(ctx);
+    void serviceLoop(const ParsedWebSocketUrl& parsed) noexcept {
+        struct ServiceCleanup {
+            Impl& self;
+            lws_context* ctx{nullptr};
+            ~ServiceCleanup() noexcept {
+                if (ctx != nullptr) {
+                    {
+                        const std::lock_guard<std::mutex> lock(self.cancel_mutex);
+                        self.cancel_context = nullptr;
+                    }
+                    self.active_wsi = nullptr;
+                    lws_context_destroy(ctx);
 #if ALPACA_LWS_TLS_IS_OPENSSL
-            OPENSSL_thread_stop();
+                    OPENSSL_thread_stop();
 #endif
-            finishService();
-            return;
-        }
-
-        while (true) {
-            bool stopping = false;
-            bool has_tx = false;
+                }
+                self.finishService();
+            }
+        };
+        ServiceCleanup cleanup{*this, nullptr};
+        try {
+            on_service_thread = true;
+            // Register library cleanup before callbacks can retire a worker.
+            keepOpenSslInitialized();
+            (void)retiredServices();
+            bool already_stopped = false;
             {
                 const std::lock_guard<std::mutex> lock(mutex);
-                stopping = stop_requested;
-                has_tx = !tx_queue.empty();
+                already_stopped = stop_requested;
             }
-            if (stopping) {
-                break;
+            if (already_stopped) {
+                return;
             }
-            if (active_wsi != nullptr && has_tx) {
-                lws_callback_on_writable(active_wsi);
-            }
-            if (lws_service(ctx, 50) < 0) {
-                break;
-            }
-        }
 
-        setState(ConnectionState::Disconnecting);
-        {
-            const std::lock_guard<std::mutex> lock(cancel_mutex);
-            cancel_context = nullptr;
+            setState(ConnectionState::Connecting);
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                already_stopped = stop_requested;
+            }
+            if (already_stopped) {
+                setState(ConnectionState::Disconnecting);
+                return;
+            }
+
+            lws_context_creation_info info{};
+            info.port = CONTEXT_PORT_NO_LISTEN;
+            info.protocols = protocols.data();
+            info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
+            info.retry_and_idle_policy = &retry_policy;
+            info.user = this;
+
+            lws_context* ctx = lws_create_context(&info);
+            if (ctx == nullptr) {
+                const Status err(1, "Failed to create libwebsockets context");
+                emitError(err);
+                settleConnect(err);
+                return;
+            }
+            cleanup.ctx = ctx;
+            {
+                const std::lock_guard<std::mutex> lock(cancel_mutex);
+                cancel_context = ctx;
+            }
+
+            const std::string header_host =
+                parsed.host.find(':') != std::string::npos ? ("[" + parsed.host + "]") : parsed.host;
+            const bool default_port = (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80);
+            const std::string host_header =
+                default_port ? header_host : (header_host + ":" + std::to_string(parsed.port));
+
+            lws_client_connect_info ccinfo{};
+            ccinfo.context = ctx;
+            ccinfo.address = parsed.host.c_str();
+            ccinfo.port = static_cast<int>(parsed.port);
+            ccinfo.path = parsed.path.c_str();
+            ccinfo.host = host_header.c_str();
+            ccinfo.origin = host_header.c_str();
+            ccinfo.local_protocol_name = "alpaca-ws";
+            ccinfo.protocol = nullptr;
+            ccinfo.ssl_connection = parsed.use_tls ? LCCSCF_USE_SSL : 0;
+            ccinfo.userdata = this;
+
+            if (lws_client_connect_via_info(&ccinfo) == nullptr) {
+                const Status err(1, "Failed to initiate WebSocket connection");
+                emitError(err);
+                settleConnect(err);
+                return;
+            }
+
+            while (true) {
+                bool stopping = false;
+                bool has_tx = false;
+                {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    stopping = stop_requested;
+                    has_tx = !tx_queue.empty();
+                }
+                if (stopping) {
+                    break;
+                }
+                if (active_wsi != nullptr && has_tx) {
+                    lws_callback_on_writable(active_wsi);
+                }
+                if (lws_service(ctx, 50) < 0) {
+                    break;
+                }
+            }
+
+            setState(ConnectionState::Disconnecting);
+        } catch (const std::exception& ex) {
+            handleCallbackException(ex.what(), true);
+            setState(ConnectionState::Disconnecting);
+        } catch (...) {
+            handleCallbackException(nullptr, true);
+            setState(ConnectionState::Disconnecting);
         }
-        active_wsi = nullptr;
-        lws_context_destroy(ctx);
-#if ALPACA_LWS_TLS_IS_OPENSSL
-        OPENSSL_thread_stop();
-#endif
-        finishService();
     }
 
-    void finishService() {
+    void finishService() noexcept {
         struct FinishGuard {
             Impl& self;
             ~FinishGuard() noexcept {
@@ -1099,13 +1164,12 @@ struct Client::Impl {
                 return;
             }
 #if ALPACA_USE_PTHREAD_TRYJOIN || ALPACA_USE_PTHREAD_EXIT_KEY
-            if (pthread_detach(handle_) == 0) {
-                joinable_ = false;
-                handle_ = pthread_t{};
+            (void)pthread_detach(handle_);
+            joinable_ = false;
+            handle_ = pthread_t{};
 #if ALPACA_USE_PTHREAD_EXIT_KEY
-                exited_.reset();
+            exited_.reset();
 #endif
-            }
 #else
             try {
                 thread_.detach();
@@ -1489,6 +1553,7 @@ struct Client::Impl {
     bool stop_requested = false;
     bool connect_settled = false;
     Status connect_status;
+    Status fallback_callback_error{1, "WebSocket callback threw exception"};
     std::deque<std::string> tx_queue;
 
     Callbacks callbacks;
@@ -1646,6 +1711,7 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
                 shared->stop_requested = false;
                 shared->connect_settled = false;
                 shared->connect_status = Status();
+                shared->fallback_callback_error = Status(1, "WebSocket callback threw exception");
                 shared->cleanseTxQueueLocked();
                 shared->sent_data_auth = false;
                 shared->rx_buffer.clear();
@@ -1774,8 +1840,11 @@ Status Handler::run(Environment& env) {
     }
 
     std::shared_ptr<Client> client = std::make_shared<Client>(env, std::move(cfg));
-    Status terminal_error;
-    std::mutex err_mutex;
+    struct ErrorState {
+        std::mutex mutex;
+        Status terminal_error;
+    };
+    const std::shared_ptr<ErrorState> error_state = std::make_shared<ErrorState>();
 
     client->onTradingReply([this](const Reply& reply) {
         if (reply.reply_type != ReplyType::Update) {
@@ -1787,12 +1856,32 @@ Status Handler::run(Environment& env) {
             on_account_update_(reply.data);
         }
     });
-    client->onError([&terminal_error, &err_mutex](const Status& err) {
-        const std::lock_guard<std::mutex> lock(err_mutex);
-        if (terminal_error.ok()) {
-            terminal_error = err;
+    client->onError([error_state](const Status& err) {
+        const std::lock_guard<std::mutex> lock(error_state->mutex);
+        if (error_state->terminal_error.ok()) {
+            error_state->terminal_error = err;
         }
     });
+
+    struct ActiveClientGuard {
+        Handler& handler;
+        std::shared_ptr<Client> client;
+        bool needs_stop{true};
+        ~ActiveClientGuard() noexcept {
+            {
+                const std::lock_guard<std::mutex> lock(handler.client_mutex_);
+                if (handler.active_client_ == client) {
+                    handler.active_client_.reset();
+                }
+            }
+            if (needs_stop && client) {
+                try {
+                    client->stop();
+                } catch (...) {  // NOLINT(bugprone-empty-catch): destructor cannot propagate exceptions
+                }
+            }
+        }
+    };
 
     // Make the client visible to stop() only once its worker exists, before waiting for the handshake.
     std::unique_lock<std::mutex> publication_lock(client_mutex_);
@@ -1800,22 +1889,18 @@ Status Handler::run(Environment& env) {
         return {1, "WebSocket handler is already running"};
     }
     active_client_ = client;
+    ActiveClientGuard active_guard{*this, client, true};
     Status start_status = client->startImpl(std::move(publication_lock));
     if (!start_status.ok()) {
-        const std::lock_guard<std::mutex> lock(client_mutex_);
-        active_client_.reset();
+        active_guard.needs_stop = false;
         return start_status;
     }
 
     client->wait();
+    active_guard.needs_stop = false;
 
-    {
-        const std::lock_guard<std::mutex> lock(client_mutex_);
-        active_client_.reset();
-    }
-
-    const std::lock_guard<std::mutex> lock(err_mutex);
-    return terminal_error;
+    const std::lock_guard<std::mutex> lock(error_state->mutex);
+    return error_state->terminal_error;
 }
 
 void Handler::stop() {
