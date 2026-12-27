@@ -12,11 +12,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
   - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
-  - Safely detach `service_thread` in `~Impl()` if a `stream::Client` is destroyed from inside one of its own callbacks instead of triggering `std::terminate()`.
+  - Defer joining workers destroyed from a stream callback and finish joining them before process exit.
   - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
   - Serialize shutdown with worker launch so a concurrent start cannot lose cancellation. Keep `wait()` and failed handshake cleanup tied to the original worker.
   - Allow two stream callbacks to stop each other without waiting on each other's threads. Release outgoing callbacks before installing a replacement stream during move assignment.
-  - Stop dispatching remaining messages in a multi-event Market Data JSON frame when a callback calls `stop()`.
+  - Skip further delivery of a frame after a callback stops the stream. Release replaced callbacks outside the client lock and cancel pending callbacks on destruction.
+  - Avoid waiting on another stream from a callback. Cap the initial handshake timeout at 65,535 seconds to prevent large durations from overflowing.
   - Zeroize outbound WebSocket frame buffers and queued payloads with `OPENSSL_cleanse`, and reject empty port delimiters (`wss://host:/path`) in `parseWebSocketUrl()`.
   - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
 - **REST keep-alive retry bounds & path parameter validation (`Client`):**

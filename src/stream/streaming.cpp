@@ -463,34 +463,63 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         tx_queue.clear();
     }
 
-    void setState(ConnectionState next) {
-        std::function<void(ConnectionState)> cb;
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            if (!running && next != ConnectionState::Disconnected) {
-                return;
-            }
-            if (state == next) {
-                return;
-            }
-            state = next;
-            cb = state_cb;
+    // Hold just the callback in flight. User code, including capture destructors,
+    // can call back into the client and must never run under the state mutex.
+    template <typename Arg>
+    using Callback = std::shared_ptr<const std::function<void(Arg)>>;
+
+    struct Callbacks {
+        Callback<const Reply&> reply;
+        Callback<const DataMessage&> data;
+        Callback<std::string_view> raw;
+        Callback<ConnectionState> state;
+        Callback<const Status&> error;
+    };
+
+    template <typename Arg>
+    void replaceCallback(Callback<Arg>& slot, std::function<void(Arg)> callback) {
+        Callback<Arg> next;
+        if (callback) {
+            next = std::make_shared<const std::function<void(Arg)>>(std::move(callback));
         }
-        if (cb) {
-            cb(next);
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!retired) {
+            slot.swap(next);
         }
     }
 
-    void emitError(const Status& err) {
-        std::function<void(const Status&)> cb;
+    template <typename Arg, typename Value>
+    void dispatch(const Callback<Arg>& slot, const Value& value) {
+        Callback<Arg> cb;
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            cb = error_cb;
+            if (stop_requested) {
+                return;
+            }
+            cb = slot;
         }
         if (cb) {
-            cb(err);
+            (*cb)(value);
         }
     }
+
+    void setState(ConnectionState next) {
+        Callback<ConnectionState> cb;
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (state == next ||
+                (stop_requested && next != ConnectionState::Disconnecting && next != ConnectionState::Disconnected)) {
+                return;
+            }
+            state = next;
+            cb = callbacks.state;
+        }
+        if (cb) {
+            (*cb)(next);
+        }
+    }
+
+    void emitError(const Status& err) { dispatch(callbacks.error, err); }
 
     void settleConnect(Status status) {
         const std::lock_guard<std::mutex> lock(mutex);
@@ -526,9 +555,10 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     void enqueueTextFromService(std::string payload) {
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            if (tx_queue.size() < kMaxTxQueueSize) {
-                tx_queue.push_back(std::move(payload));
+            if (stop_requested || tx_queue.size() >= kMaxTxQueueSize) {
+                return;
             }
+            tx_queue.push_back(std::move(payload));
         }
         if (active_wsi != nullptr) {
             lws_callback_on_writable(active_wsi);
@@ -536,17 +566,12 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void handleFrame(const std::string& frame) {
-        std::function<void(std::string_view)> raw_cb;
-        std::function<void(const Reply&)> reply_cb;
-        std::function<void(const DataMessage&)> data_cb;
+        dispatch(callbacks.raw, frame);
         {
             const std::lock_guard<std::mutex> lock(mutex);
-            raw_cb = raw_message_cb;
-            reply_cb = trading_reply_cb;
-            data_cb = data_message_cb;
-        }
-        if (raw_cb) {
-            raw_cb(frame);
+            if (stop_requested) {
+                return;
+            }
         }
 
         if (config.mode == StreamMode::TradingUpdates) {
@@ -576,9 +601,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                     }
                 }
             }
-            if (reply_cb) {
-                reply_cb(reply);
-            }
+            dispatch(callbacks.reply, reply);
             return;
         }
 
@@ -611,9 +634,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
                 emitError(
                     Status(1, "Market data stream error (" + std::to_string(msg.error_code) + "): " + msg.message));
             }
-            if (data_cb) {
-                data_cb(msg);
-            }
+            dispatch(callbacks.data, msg);
         }
     }
 
@@ -765,7 +786,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void serviceLoop(const ParsedWebSocketUrl& parsed) {
-        current_service = this;
+        on_service_thread = true;
         bool already_stopped = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -776,6 +797,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
 
+        // Register library cleanup before callbacks can retire a worker.
+        keepOpenSslInitialized();
         setState(ConnectionState::Connecting);
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -787,7 +810,6 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
 
-        keepOpenSslInitialized();
         lws_context_creation_info info{};
         info.port = CONTEXT_PORT_NO_LISTEN;
         info.protocols = protocols.data();
@@ -884,20 +906,51 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         };
         const FinishGuard guard{*this};
         settleConnect(Status(1, "WebSocket service exited before connection"));
-        std::function<void(ConnectionState)> cb;
-        bool state_changed = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
             cleanseTxQueueLocked();
-            if (state != ConnectionState::Disconnected) {
-                state = ConnectionState::Disconnected;
-                cb = state_cb;
-                state_changed = true;
+        }
+        setState(ConnectionState::Disconnected);
+    }
+
+    // A callback cannot join a worker it just stopped. Keep its handle until
+    // the worker releases the client, and join outstanding workers at exit.
+    struct RetiredServices {
+        struct Entry {
+            std::weak_ptr<Impl> owner;
+            std::thread worker;
+        };
+        std::mutex mutex;
+        std::vector<Entry> entries;
+
+        void adopt(Impl& client) {
+            reap(false);
+            const std::lock_guard<std::mutex> lock(mutex);
+            entries.emplace_back(client.weak_from_this(), std::move(client.service_thread));
+        }
+
+        ~RetiredServices() { reap(true); }
+
+        void reap(bool all) {
+            std::unique_lock<std::mutex> lock(mutex);
+            for (;;) {
+                const auto ready = std::find_if(entries.begin(), entries.end(),
+                                                [all](const Entry& entry) { return all || entry.owner.expired(); });
+                if (ready == entries.end()) {
+                    return;
+                }
+                std::thread worker = std::move(ready->worker);
+                entries.erase(ready);
+                lock.unlock();
+                worker.join();
+                lock.lock();
             }
         }
-        if (state_changed && cb) {
-            cb(ConnectionState::Disconnected);
-        }
+    };
+
+    static RetiredServices& retiredServices() {
+        static RetiredServices services;
+        return services;
     }
 
     void waitForService(std::uint64_t target) {
@@ -931,7 +984,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
 
     // Service-thread-only fields.
     // Each worker runs exactly one service loop, including all of its callbacks.
-    inline static thread_local const Impl* current_service = nullptr;
+    inline static thread_local bool on_service_thread = false;
     lws* active_wsi = nullptr;
     std::string rx_buffer;
     bool sent_data_auth = false;
@@ -946,11 +999,8 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
     Status connect_status;
     std::deque<std::string> tx_queue;
 
-    std::function<void(const Reply&)> trading_reply_cb;
-    std::function<void(const DataMessage&)> data_message_cb;
-    std::function<void(std::string_view)> raw_message_cb;
-    std::function<void(ConnectionState)> state_cb;
-    std::function<void(const Status&)> error_cb;
+    Callbacks callbacks;
+    bool retired = false;
 
     std::mutex cancel_mutex;
     lws_context* cancel_context = nullptr;
@@ -969,8 +1019,23 @@ Client::~Client() {
 }
 
 void Client::releaseImpl() noexcept {
+    if (!impl_) {
+        return;
+    }
+    Impl::Callbacks outgoing;
     try {
+        {
+            const std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->retired = true;
+            outgoing = std::move(impl_->callbacks);
+        }
         stop();
+        if (Impl::on_service_thread) {
+            const std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+            if (impl_->service_thread.joinable()) {
+                Impl::retiredServices().adopt(*impl_);
+            }
+        }
     } catch (...) {  // NOLINT(bugprone-empty-catch): release the client even if the thread join failed.
     }
     // Clear the wrapper before releasing captures that might call stop() on it.
@@ -989,43 +1054,33 @@ Client& Client::operator=(Client&& other) noexcept {
 }
 
 void Client::onTradingReply(std::function<void(const Reply&)> callback) {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->replaceCallback(impl_->callbacks.reply, std::move(callback));
     }
-    const std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->trading_reply_cb = std::move(callback);
 }
 
 void Client::onDataMessage(std::function<void(const DataMessage&)> callback) {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->replaceCallback(impl_->callbacks.data, std::move(callback));
     }
-    const std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->data_message_cb = std::move(callback);
 }
 
 void Client::onRawMessage(std::function<void(std::string_view)> callback) {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->replaceCallback(impl_->callbacks.raw, std::move(callback));
     }
-    const std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->raw_message_cb = std::move(callback);
 }
 
 void Client::onStateChange(std::function<void(ConnectionState)> callback) {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->replaceCallback(impl_->callbacks.state, std::move(callback));
     }
-    const std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->state_cb = std::move(callback);
 }
 
 void Client::onError(std::function<void(const Status&)> callback) {
-    if (!impl_) {
-        return;
+    if (impl_) {
+        impl_->replaceCallback(impl_->callbacks.error, std::move(callback));
     }
-    const std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->error_cb = std::move(callback);
 }
 
 Status Client::start() {
@@ -1037,8 +1092,8 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
     if (!shared) {
         return {1, "WebSocket client was moved from"};
     }
-    if (Impl::current_service == shared.get()) {
-        return {1, "WebSocket client cannot start from its own callback"};
+    if (Impl::on_service_thread) {
+        return {1, "WebSocket client cannot start from a stream callback"};
     }
 
     // A failed handshake must finish its cleanup before a new start can reuse the state.
@@ -1072,6 +1127,9 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
         }
         {
             const std::lock_guard<std::mutex> lock(shared->mutex);
+            if (shared->retired) {
+                return {1, "WebSocket client is shutting down"};
+            }
             shared->stop_requested = false;
             shared->connect_settled = false;
             shared->connect_status = Status();
@@ -1087,9 +1145,7 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
         publication_lock.unlock();
     }
 
-    const std::chrono::seconds timeout = shared->config.connect_timeout > std::chrono::seconds::zero()
-                                             ? shared->config.connect_timeout
-                                             : std::chrono::seconds{10};
+    const std::chrono::seconds timeout{clampSeconds(shared->config.connect_timeout, 10)};
     Status result;
     bool timed_out = false;
     {
@@ -1112,13 +1168,13 @@ void Client::stop() {
     // Callbacks can stop each other's streams. Neither worker may wait for the other.
     const std::shared_ptr<Impl> shared = impl_;
     if (shared) {
-        shared->stopImpl(Impl::current_service == nullptr);
+        shared->stopImpl(!Impl::on_service_thread);
     }
 }
 
 void Client::wait() {
     const std::shared_ptr<Impl> shared = impl_;
-    if (!shared || Impl::current_service == shared.get()) {
+    if (!shared || Impl::on_service_thread) {
         return;
     }
     std::uint64_t generation = 0;

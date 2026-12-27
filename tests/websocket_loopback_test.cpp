@@ -745,44 +745,27 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
         std::condition_variable cv;
         bool ready_to_destroy = false;
         bool destroyed_in_callback = false;
-        bool disconnected = false;
-        bool impl_destroyed = false;
         std::unique_ptr<Client> client;
     };
-    struct ImplDestroyedSentinel {
-        explicit ImplDestroyedSentinel(std::shared_ptr<SharedState> s) : state(std::move(s)) {}
-        ImplDestroyedSentinel(const ImplDestroyedSentinel&) = delete;
-        ImplDestroyedSentinel& operator=(const ImplDestroyedSentinel&) = delete;
-        ~ImplDestroyedSentinel() {
-            const std::lock_guard<std::mutex> lock(state->mu);
-            state->impl_destroyed = true;
-            state->cv.notify_all();
-        }
-        std::shared_ptr<SharedState> state;
-    };
-    std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
-    std::shared_ptr<ImplDestroyedSentinel> sentinel = std::make_shared<ImplDestroyedSentinel>(state);
+    const std::shared_ptr<SharedState> state = std::make_shared<SharedState>();
     std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
-
-    client->onRawMessage([state](std::string_view) {
+    std::shared_ptr<int> pending = std::make_shared<int>(0);
+    client->onTradingReply([pending](const Reply&) { ADD_FAILURE() << "Reply after destruction"; });
+    client->onStateChange([pending](ConnectionState st) { EXPECT_NE(st, ConnectionState::Disconnected); });
+    client->onRawMessage([state, handlers = std::weak_ptr<int>(pending)](std::string_view) {
         std::unique_ptr<Client> to_destroy;
         {
             std::unique_lock<std::mutex> lock(state->mu);
             state->cv.wait(lock, [&]() { return state->ready_to_destroy; });
-            EXPECT_FALSE(state->impl_destroyed);
             to_destroy = std::move(state->client);
-            state->destroyed_in_callback = true;
         }
         to_destroy.reset();
+        EXPECT_TRUE(handlers.expired());
+        const std::lock_guard<std::mutex> lock(state->mu);
+        state->destroyed_in_callback = true;
         state->cv.notify_all();
     });
-    client->onStateChange([state, sentinel = std::move(sentinel)](ConnectionState st) {
-        if (st == ConnectionState::Disconnected) {
-            const std::lock_guard<std::mutex> lock(state->mu);
-            state->disconnected = true;
-            state->cv.notify_all();
-        }
-    });
+    pending.reset();
 
     ASSERT_TRUE(client->start().ok());
     const bool sent = client->sendText("trigger").ok();
@@ -798,9 +781,7 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideCallbackDoesNotTerminate) {
 
     {
         std::unique_lock<std::mutex> lock(state->mu);
-        EXPECT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() {
-            return state->destroyed_in_callback && state->disconnected && state->impl_destroyed;
-        }));
+        EXPECT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{5}, [&]() { return state->destroyed_in_callback; }));
         // Reclaim the client on timeout so its callbacks cannot keep state alive.
         client = std::move(state->client);
     }
@@ -821,12 +802,14 @@ TEST(WebSocketLoopbackTest, DisconnectingCallbacksCanStopEachOther) {
     first.onStateChange([&](ConnectionState state) {
         if (state == ConnectionState::Disconnecting) {
             second.stop();
+            second.wait();
             ++stops;
         }
     });
     second.onStateChange([&](ConnectionState state) {
         if (state == ConnectionState::Disconnecting) {
             first.stop();
+            first.wait();
             ++stops;
         }
     });
@@ -852,8 +835,14 @@ TEST(WebSocketLoopbackTest, ReleasingOldCallbackCannotStopMoveReplacement) {
         ~StopOnRelease() { client.stop(); }
     };
     destination.onError([guard = std::make_shared<StopOnRelease>(destination)](const Status&) {});
-    destination = std::move(source);
-    EXPECT_TRUE(destination.isRunning());
+    destination.onStateChange([&](ConnectionState state) {
+        if (state == ConnectionState::Disconnecting) {
+            destination = std::move(source);
+        }
+    });
+    ASSERT_TRUE(destination.start().ok());
+    destination.stop();
+    EXPECT_TRUE(destination.sendText("still active").ok());
     EXPECT_FALSE(source.isRunning());
 }
 
