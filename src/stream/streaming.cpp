@@ -901,7 +901,7 @@ struct Client::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    static void stopImpl(const std::shared_ptr<Impl>& shared) {
+    static void stopImpl(std::shared_ptr<Impl> shared) {
         if (!shared) {
             return;
         }
@@ -1026,6 +1026,13 @@ Status Client::start() {
     std::shared_ptr<Impl> shared = impl_;
     if (!shared) {
         return {1, "WebSocket client was moved from"};
+    }
+    // A caller holding the lifecycle lock can be joining this callback's thread.
+    {
+        const std::lock_guard<std::mutex> lock(shared->mutex);
+        if (std::this_thread::get_id() == shared->service_tid) {
+            return {1, "WebSocket client cannot start from its own callback"};
+        }
     }
 
     const std::string target_url = !shared->config.url.empty() ? shared->config.url

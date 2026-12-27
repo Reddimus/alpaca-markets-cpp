@@ -13,10 +13,12 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
   - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
   - Safely detach `service_thread` in `~Impl()` if a `stream::Client` is destroyed from inside one of its own callbacks instead of triggering `std::terminate()`.
+  - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
   - Stop dispatching remaining messages in a multi-event Market Data JSON frame when a callback calls `stop()`.
   - Zeroize outbound WebSocket frame buffers and queued payloads with `OPENSSL_cleanse`, and reject empty port delimiters (`wss://host:/path`) in `parseWebSocketUrl()`.
   - Enable `LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT` on the loopback TLS test vhost and add positive trusted-CA and hostname-mismatch loopback TLS tests.
 - **REST keep-alive retry bounds & path parameter validation (`Client`):**
+  - Prevent automatic resubmission of a write when TLS closes without an HTTP response. Count a stale-connection retry against the configured GET retry limit, including `noRetries()`.
   - Restrict pooled keep-alive transparent reconnects on `GET` to stale-socket transport errors on attempt 0, preventing reused connections from doubling read timeouts, retrying oversized payloads or TLS verification errors, or exceeding `max_retries`.
   - Validate non-empty required ID and symbol path parameters before network I/O across Trading v2, Watchlists, Market Data v2, and Crypto v1beta3 endpoints, preventing empty path segments from misrouting mutating watchlist calls or hitting collection endpoints.
 - **Environment configuration & secret zeroization (`Environment`):**

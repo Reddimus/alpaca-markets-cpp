@@ -57,8 +57,15 @@ public:
         set_follow_location(false);
         set_keep_alive(true);
         enable_server_certificate_verification(true);
+        // cpp-httplib can retry after TLS closes without a response, even for an
+        // order that was already received. It buffers headers before writing to
+        // the socket, so reject a second write within the same SDK attempt.
+        set_header_writer([this](httplib::Stream& stream, httplib::Headers& headers) {
+            return std::exchange(headers_written_, true) ? -1 : httplib::detail::write_headers(stream, headers);
+        });
     }
 
+    void beginAttempt() noexcept { headers_written_ = false; }
     [[nodiscard]] std::chrono::seconds readTimeout() const noexcept { return read_timeout_; }
 
 private:
@@ -67,6 +74,7 @@ private:
     }
 
     std::chrono::seconds read_timeout_;
+    bool headers_written_ = false;
 };
 
 bool isStaleKeepAliveError(httplib::Error err, std::chrono::steady_clock::duration elapsed,
@@ -306,14 +314,15 @@ struct Client::TransportPool {
         const RetryConfig& retry = environment.getRetryConfig();
         const int retries = std::clamp(retry.max_retries, 0, 100);
         for (int attempt = 0;; ++attempt) {
+            lease.get().beginAttempt();
             const std::chrono::steady_clock::time_point attempt_start = std::chrono::steady_clock::now();
             httplib::Result resp = lease.get().Get(path, headers);
             const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - attempt_start;
-            if (!resp && attempt == 0 && lease.reused() &&
+            if (!resp && attempt == 0 && retries > 0 && lease.reused() &&
                 isStaleKeepAliveError(resp.error(), elapsed, lease.get().readTimeout())) {
                 HostPool& pool = poolFor(host);
                 lease.replace(std::make_unique<ConfiguredClient>(pool.base_url, environment));
-                resp = lease.get().Get(path, headers);
+                continue;
             }
             if (!resp) {
                 lease.discard();
@@ -339,6 +348,7 @@ struct Client::TransportPool {
             return sendGet(host, path);
         }
         ScopedLease lease = acquire(host);
+        lease.get().beginAttempt();
         httplib::Result resp;
         switch (method) {
             case HttpMethod::Post:

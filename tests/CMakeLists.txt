@@ -19,7 +19,7 @@ target_compile_definitions(alpaca_markets_tests PRIVATE
 )
 
 include(GoogleTest)
-gtest_discover_tests(alpaca_markets_tests)
+gtest_discover_tests(alpaca_markets_tests PROPERTIES TIMEOUT 30)
 
 # Glaze parse-throughput regression guard.
 add_executable(alpaca_markets_parse_benchmark
@@ -44,3 +44,16 @@ add_test(NAME alpaca_markets_rest_transport
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_rest_transport.py"
         $<TARGET_FILE:alpaca_markets_rest_probe>)
 set_tests_properties(alpaca_markets_rest_transport PROPERTIES TIMEOUT 30)
+
+# cpp-httplib uses OpenSSL's SSL_CERT_FILE trust path on Linux.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(ALPACA_TEST_OPENSSL openssl)
+    if(ALPACA_TEST_OPENSSL)
+        target_compile_definitions(alpaca_markets_rest_probe PRIVATE ALPACA_TEST_TLS_CLOSE)
+        target_link_options(alpaca_markets_rest_probe PRIVATE "LINKER:--wrap=SSL_write")
+        add_test(NAME alpaca_markets_rest_tls_close
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_rest_tls_close.py"
+                $<TARGET_FILE:alpaca_markets_rest_probe> "${ALPACA_TEST_OPENSSL}")
+        set_tests_properties(alpaca_markets_rest_tls_close PROPERTIES TIMEOUT 30)
+    endif()
+endif()

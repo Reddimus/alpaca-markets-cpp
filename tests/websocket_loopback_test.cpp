@@ -389,8 +389,6 @@ TEST(WebSocketLoopbackTest, MarketDataV2AuthSubscribeAndDecode) {
     cfg.data_subscription.quotes = {"AAPL"};
     cfg.data_subscription.bars = {"AAPL"};
 
-    Client client(env, cfg);
-
     std::mutex mu;
     std::condition_variable cv;
     bool got_trade = false;
@@ -400,6 +398,7 @@ TEST(WebSocketLoopbackTest, MarketDataV2AuthSubscribeAndDecode) {
     double quote_ask = 0.0;
     double bar_volume = 0.0;
 
+    Client client(env, cfg);
     client.onDataMessage([&](const DataMessage& msg) {
         const std::lock_guard<std::mutex> lock(mu);
         if (msg.type == DataMessageType::Trade && msg.trade.has_value()) {
@@ -448,11 +447,11 @@ TEST(WebSocketLoopbackTest, OversizedIncomingFrameIsRejectedSafely) {
     cfg.max_frame_bytes = 128;
     cfg.auto_authenticate = false;
 
-    Client client(env, cfg);
-
     std::mutex mu;
     std::condition_variable cv;
     std::string error_text;
+
+    Client client(env, cfg);
     client.onError([&](const Status& err) {
         const std::lock_guard<std::mutex> lock(mu);
         error_text = err.getMessage();
@@ -492,10 +491,11 @@ TEST(WebSocketLoopbackTest, MultiChunkLargeFrameOver64KiBIsReassembledIntact) {
     cfg.url = server.url("/stream");
     cfg.auto_authenticate = false;
 
-    Client client(env, cfg);
     std::mutex mu;
     std::condition_variable cv;
     std::string received_raw;
+
+    Client client(env, cfg);
     client.onRawMessage([&](std::string_view raw) {
         const std::lock_guard<std::mutex> lock(mu);
         received_raw.assign(raw.data(), raw.size());
@@ -527,12 +527,12 @@ TEST(WebSocketLoopbackTest, TradingAuthorizationFailsClosedOnNonAuthorizedStatus
     StreamConfig cfg;
     cfg.mode = StreamMode::TradingUpdates;
     cfg.trading_streams = {StreamType::TradeUpdates};
-    Client client(env, cfg);
-
     std::mutex mu;
     std::condition_variable cv;
     std::string error_msg;
     bool saw_authenticated = false;
+
+    Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
         if (st == ConnectionState::Authenticated) {
             saw_authenticated = true;
@@ -566,9 +566,9 @@ TEST(WebSocketLoopbackTest, StopInsideOnStateChangeDoesNotDeadlock) {
     StreamConfig cfg;
     cfg.url = server.url("/stream");
     cfg.auto_authenticate = false;
-    Client client(env, cfg);
-
     bool stopped_from_callback = false;
+
+    Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
         if (st == ConnectionState::Connecting && !stopped_from_callback) {
             stopped_from_callback = true;
@@ -612,10 +612,11 @@ TEST(WebSocketLoopbackTest, TlsLoopbackAcceptsTrustedCaCertificateAndReceivesFra
     cfg.auto_authenticate = false;
     cfg.connect_timeout = std::chrono::seconds{5};
 
-    Client client(env, cfg);
     std::mutex mu;
     std::condition_variable cv;
     bool got_connected = false;
+
+    Client client(env, cfg);
     client.onDataMessage([&](const DataMessage& msg) {
         if (msg.type == DataMessageType::Success && msg.message == "connected") {
             const std::lock_guard<std::mutex> lock(mu);
@@ -666,14 +667,13 @@ TEST(WebSocketLoopbackTest, StateChangeCallbacksAreStrictlyOrderedAndSingleThrea
     StreamConfig cfg;
     cfg.mode = StreamMode::MarketData;
     cfg.url = server.url("/v2/iex");
-    Client client(env, cfg);
-
     // Intentionally unsynchronized vector: TSan will flag any concurrent state callback invocation.
     std::vector<ConnectionState> observed_states;
     std::mutex auth_mu;
     std::condition_variable auth_cv;
     bool authenticated = false;
 
+    Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
         observed_states.push_back(st);
         if (st == ConnectionState::Authenticated) {
@@ -709,9 +709,9 @@ TEST(WebSocketLoopbackTest, StopInsideDataMessageStopsRemainingBatchDispatch) {
     cfg.mode = StreamMode::MarketData;
     cfg.url = server.url("/v2/iex");
     cfg.auto_authenticate = false;
-    Client client(env, cfg);
-
     int delivered = 0;
+
+    Client client(env, cfg);
     client.onDataMessage([&](const DataMessage&) {
         ++delivered;
         client.stop();
@@ -803,9 +803,9 @@ TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {
     StreamConfig cfg;
     cfg.url = server.url("/stream");
     cfg.auto_authenticate = false;
-    Client client(env, cfg);
-
     bool stopped_on_disconnect = false;
+
+    Client client(env, cfg);
     client.onStateChange([&](ConnectionState st) {
         if (st == ConnectionState::Disconnected) {
             stopped_on_disconnect = true;
@@ -820,6 +820,44 @@ TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
 }
 
+TEST(WebSocketLoopbackTest, StartInsideDisconnectedCallbackIsRejectedDuringStop) {
+    LoopbackWsServer server({}, nullptr);
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = server.url();
+    cfg.auto_authenticate = false;
+    bool rejected = false;
+    Client client(env, cfg);
+    client.onStateChange([&](ConnectionState st) {
+        if (st == ConnectionState::Disconnected) {
+            rejected = !client.start().ok();
+        }
+    });
+
+    ASSERT_TRUE(client.start().ok());
+    client.stop();
+    EXPECT_TRUE(rejected);
+    EXPECT_FALSE(client.isRunning());
+}
+
+TEST(WebSocketLoopbackTest, DestroyingClientInsideDisconnectedCallbackDuringStop) {
+    LoopbackWsServer server({}, nullptr);
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = server.url();
+    cfg.auto_authenticate = false;
+    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
+    client->onStateChange([&](ConnectionState st) {
+        if (st == ConnectionState::Disconnected) {
+            client.reset();
+        }
+    });
+
+    ASSERT_TRUE(client->start().ok());
+    client->stop();
+    EXPECT_EQ(client, nullptr);
+}
+
 TEST(WebSocketLoopbackTest, DestroyingClientInsideConnectingCallbackDoesNotUseAfterFree) {
     LoopbackWsServer server({}, nullptr);
 
@@ -829,8 +867,8 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideConnectingCallbackDoesNotUseAf
     cfg.url = server.url("/stream");
     cfg.auto_authenticate = false;
 
-    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
     bool destroyed_in_connecting = false;
+    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
     client->onStateChange([&](ConnectionState st) {
         if (st == ConnectionState::Connecting) {
             destroyed_in_connecting = true;
