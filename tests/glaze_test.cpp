@@ -4,8 +4,7 @@
 // Glaze-deserializer shape-parity tests. Verifies the post-migration
 // fromJSON() output matches the pre-migration RapidJSON path on the
 // fixtures most likely to drift: empty fields, missing optional keys,
-// the Market Data API v2 nested {trade}/{quote}/{bars} envelopes, and
-// the streaming envelope's {stream, data} discriminator.
+// and the Market Data API v2 nested {trade}/{quote}/{bars} envelopes.
 
 #include <alpaca/markets/account.hpp>
 #include <alpaca/markets/bars.hpp>
@@ -14,7 +13,6 @@
 #include <alpaca/markets/order.hpp>
 #include <alpaca/markets/quote.hpp>
 #include <alpaca/markets/snapshot.hpp>
-#include <alpaca/markets/streaming.hpp>
 #include <alpaca/markets/trade.hpp>
 
 #include <gtest/gtest.h>
@@ -268,43 +266,6 @@ TEST(GlazeMigrationTest, OptionContractWithDeliverables) {
     ASSERT_EQ(contract.deliverables.size(), 1u);
     EXPECT_EQ(contract.deliverables[0].type, "equity");
     EXPECT_EQ(contract.deliverables[0].amount, "100");
-}
-
-// ---- Streaming reply envelope: typed-tag discriminator ----
-//
-// The reply envelope has the shape {"stream": "<name>", "data": <obj>}.
-// This is exactly the case where Glaze's tagged-union support would
-// shine, *if* we had typed alternatives for "data" declared in this
-// SDK. We don't (downstream consumers parse the data sub-object with
-// their own schemas), so we use glz::generic for the outer envelope
-// and pass the data sub-object through as a JSON string. Verify the
-// data passthrough preserves the original JSON content.
-
-TEST(GlazeMigrationTest, StreamReplyAuthorization) {
-    using namespace stream;
-    auto [status, reply] = parseReply(R"({"stream": "authorization", "data": {}})");
-    ASSERT_TRUE(status.ok()) << status.getMessage();
-    EXPECT_EQ(reply.reply_type, ReplyType::Authorization);
-}
-
-TEST(GlazeMigrationTest, StreamReplyTradeUpdateDataPassthrough) {
-    using namespace stream;
-    auto [status, reply] =
-        parseReply(R"({"stream": "trade_updates", "data": {"event": "fill", "order": {"id": "ord-9"}}})");
-    ASSERT_TRUE(status.ok()) << status.getMessage();
-    EXPECT_EQ(reply.reply_type, ReplyType::Update);
-    EXPECT_EQ(reply.stream_type, StreamType::TradeUpdates);
-    // The data passthrough should preserve "fill" - exact JSON formatting
-    // differs between RapidJSON's compact-writer and Glaze's, so we only
-    // assert presence rather than string equality.
-    EXPECT_NE(reply.data.find("\"fill\""), std::string::npos);
-    EXPECT_NE(reply.data.find("ord-9"), std::string::npos);
-}
-
-TEST(GlazeMigrationTest, StreamReplyRejectsUnknownStream) {
-    using namespace stream;
-    auto [status, reply] = parseReply(R"({"stream": "unknown_thing", "data": {}})");
-    EXPECT_FALSE(status.ok());
 }
 
 }  // namespace

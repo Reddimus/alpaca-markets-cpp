@@ -16,6 +16,14 @@ concurrency:
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
+    env: &ccache-env
+      CMAKE_GENERATOR: Ninja
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 500M
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -24,16 +32,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config clang-format-18 \
+            build-essential cmake ninja-build ccache pkg-config clang-format-18 \
             libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
 
-      - name: Build
-        run: >-
-          make build CMAKE_ARGS="-G Ninja -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON
-          -DALPACA_MARKETS_BUILD_CLI=ON"
+      - &compiler-cache
+        name: Restore and save compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          # Keep each job and sanitizer matrix entry in a separate cache.
+          key: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ strategy.job-index }}-${{ github.sha }}
+          restore-keys: ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ strategy.job-index }}-
 
-      - name: Test
-        run: make test
+      - &reset-cache-stats
+        run: ccache --zero-stats
+
+      - &release-tests
+        name: Build and test
+        run: make test CMAKE_ARGS="-DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON -DALPACA_MARKETS_BUILD_CLI=ON"
 
       - name: CLI smoke check
         run: |
@@ -41,13 +57,18 @@ jobs:
           ./build/apps/alpaca-cli --sample
 
       - name: Benchmark dry-run
-        run: make bench CMAKE_ARGS="-G Ninja -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON"
+        run: make bench CMAKE_ARGS="-DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON"
+
+      - &cache-stats
+        name: Compiler cache statistics
+        run: ccache --show-stats
 
       - name: Lint
         run: make lint CLANG_FORMAT=clang-format-18
 
   build-linux-arm64:
     runs-on: ubuntu-24.04-arm
+    env: *ccache-env
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -56,16 +77,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential cmake ninja-build ccache pkg-config \
             libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
 
-      - name: Build
-        run: >-
-          make build CMAKE_ARGS="-G Ninja -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON
-          -DALPACA_MARKETS_BUILD_CLI=ON"
-
-      - name: Test
-        run: make test
+      - *compiler-cache
+      - *reset-cache-stats
+      - *release-tests
+      - *cache-stats
 
       - name: CLI smoke check
         run: ./build/apps/alpaca-cli --sample --json
@@ -81,6 +99,7 @@ jobs:
           - check: thread-sanitizer
             target: tsan
     runs-on: ubuntu-24.04
+    env: *ccache-env
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -89,8 +108,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+            build-essential cmake ninja-build ccache pkg-config \
             libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
+
+      - *compiler-cache
+      - *reset-cache-stats
 
       - name: Lower ASLR entropy for ThreadSanitizer
         if: matrix.check == 'thread-sanitizer'
@@ -101,9 +123,15 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-        run: make ${{ matrix.target }} CMAKE_ARGS="-G Ninja"
+        run: make ${{ matrix.target }}
+
+      - *cache-stats
 
   clang-tidy:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -117,11 +145,19 @@ jobs:
             libc++-18-dev libc++abi-18-dev \
             libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
 
-      - name: Compile libraries with clang-tidy-18
+      - name: Configure library compilation database
         run: >-
-          make tidy CMAKE_ARGS="-G Ninja -DCMAKE_C_COMPILER=clang-18
-          -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-stdlib=libc++
+          make configure-tidy CMAKE_ARGS="-G Ninja -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-stdlib=libc++
           -DALPACA_MARKETS_CLANG_TIDY_EXECUTABLE=/usr/bin/clang-tidy-18"
+
+      - name: Run clang-tidy-18 on library sources
+        shell: bash
+        run: |
+          # Distribute the largest translation units first, round-robin across runners.
+          find src -name '*.cpp' -printf '%s %p\0' |
+            sort -zrn | cut -z -d ' ' -f 2- |
+            split -t '\0' -n r/${{ matrix.shard }}/${{ strategy.job-total }} |
+            xargs -0 -n 1 -P 4 -t clang-tidy-18 -p build-tidy --warnings-as-errors='*'
 
   fuzz-corpus-replay:
     runs-on: ubuntu-24.04
@@ -148,59 +184,105 @@ jobs:
 
   build-macos:
     runs-on: macos-latest
+    env: *ccache-env
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install dependencies
         run: |
-          brew install ninja pkg-config zlib brotli libwebsockets
+          brew install ninja ccache pkg-config zlib brotli libwebsockets
           openssl=$(brew deps libwebsockets | grep -E '^openssl@[0-9]+$' | head -n 1)
           test -n "$openssl" || openssl="openssl@3"
           echo "PKG_CONFIG_PATH=$(brew --prefix "$openssl")/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libwebsockets)/lib/pkgconfig:$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
           echo "CMAKE_PREFIX_PATH=$(brew --prefix "$openssl");$(brew --prefix zlib);$(brew --prefix brotli);$(brew --prefix libwebsockets)" >> "$GITHUB_ENV"
 
-      - name: Build
-        run: >-
-          make build CMAKE_ARGS="-G Ninja -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON
-          -DALPACA_MARKETS_BUILD_CLI=ON"
+      - *compiler-cache
+      - *reset-cache-stats
+      - *release-tests
 
-      - name: Test
-        run: make test
-
-      - name: Consumer builds
+      - &consumer-builds
+        name: Verify installed and FetchContent consumers
+        # Keep the isolated mktemp builds inside CCACHE_BASEDIR.
+        env:
+          TMPDIR: ${{ github.workspace }}
         run: make consumers
+
+      - *cache-stats
 
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      VCPKG_TARGET_TRIPLET: x64-windows
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\.vcpkg-cache,readwrite
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Configure with vcpkg manifest
+      - name: Initialize x64 MSVC and fingerprint the compiler
+        id: msvc
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          foreach ($name in 'PATH', 'INCLUDE', 'LIB', 'LIBPATH') {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
+          $cl = Get-Item (Get-Command cl.exe).Source
+          $hash = (Get-FileHash $cl.FullName -Algorithm SHA256).Hash.Substring(0, 16)
+          $compiler = "$env:VCToolsVersion-$($cl.VersionInfo.FileVersionRaw)-$hash"
+          Write-Host "MSVC $compiler"
+          "compiler=$compiler" >> $env:GITHUB_OUTPUT
+
+      - name: Restore vcpkg binaries
+        id: vcpkg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-v1-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.msvc.outputs.compiler }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-v1-${{ env.VCPKG_TARGET_TRIPLET }}-${{ steps.msvc.outputs.compiler }}-
+
+      - name: Install vcpkg manifest
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force .vcpkg-cache | Out-Null
           $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
           git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --quiet --depth 1 origin $baseline
           git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --quiet --detach $baseline
           & "$env:VCPKG_INSTALLATION_ROOT/bootstrap-vcpkg.bat" -disableMetrics
-          cmake -S . -B build `
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install --triplet $env:VCPKG_TARGET_TRIPLET `
+            "--x-install-root=$env:GITHUB_WORKSPACE/build/vcpkg_installed"
+
+      - name: Save vcpkg binaries
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TARGET_TRIPLET" `
+            -DVCPKG_MANIFEST_INSTALL=OFF `
             -DALPACA_MARKETS_WARNINGS_AS_ERRORS=ON `
             -DALPACA_MARKETS_BUILD_CLI=ON
 
       - name: Build
         shell: pwsh
-        run: cmake --build build --config Release -j
+        run: cmake --build build --parallel 4
 
       - name: Test
         shell: pwsh
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 120 --parallel 4
 
   consumer-smoke:
     runs-on: ubuntu-24.04
+    env: *ccache-env
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -209,10 +291,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
+            build-essential cmake ninja-build ccache pkg-config libssl-dev zlib1g-dev libbrotli-dev libwebsockets-dev
 
-      - name: Verify installed and FetchContent consumers
-        run: make consumers
+      - *compiler-cache
+      - *reset-cache-stats
+      - *consumer-builds
+      - *cache-stats
 
   markdown-lint:
     runs-on: ubuntu-24.04

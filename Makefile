@@ -1,6 +1,7 @@
 BUILD_DIR ?= build
 CMAKE_BUILD_TYPE ?= Release
 CMAKE_ARGS ?=
+CTEST_FLAGS := --output-on-failure --no-tests=error --timeout 120
 CLANG_FORMAT ?= clang-format
 DOXYGEN ?= doxygen
 PYTHON ?= python3
@@ -13,7 +14,7 @@ ASAN_OPTIONS_DEFAULT := detect_stack_use_after_return=1:strict_string_checks=1
 endif
 SOURCES := $(shell find include src tests examples apps benchmarks 2>/dev/null -type f \( -name '*.hpp' -o -name '*.cpp' \))
 
-.PHONY: all configure build debug cli smart-build models rest stream test lint format sanitize tsan tidy bench fuzz docs consumers clean help
+.PHONY: all configure build debug cli smart-build models rest stream test lint format sanitize tsan configure-tidy tidy bench fuzz docs consumers clean help
 
 all: build
 
@@ -36,7 +37,7 @@ models rest stream: configure
 	cmake --build $(BUILD_DIR) --target alpaca_markets_$@ --parallel $(NPROC)
 
 test: build
-	ctest --test-dir $(BUILD_DIR) --output-on-failure
+	ctest --test-dir $(BUILD_DIR) $(CTEST_FLAGS) --parallel 4
 
 lint:
 	$(CLANG_FORMAT) --dry-run --Werror $(SOURCES)
@@ -51,18 +52,20 @@ sanitize:
 	cmake --build build-asan --parallel $(NPROC)
 	ASAN_OPTIONS=$${ASAN_OPTIONS:-$(ASAN_OPTIONS_DEFAULT)} \
 	UBSAN_OPTIONS=$${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1} \
-		ctest --test-dir build-asan --output-on-failure
+		ctest --test-dir build-asan $(CTEST_FLAGS) --parallel 2
 
 tsan:
 	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_THREAD_SANITIZER=ON \
 		-DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
 	cmake --build build-tsan --parallel $(NPROC)
 	TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
-		ctest --test-dir build-tsan --output-on-failure
+		ctest --test-dir build-tsan $(CTEST_FLAGS) --parallel 2
 
-tidy:
+configure-tidy:
 	cmake -S . -B build-tidy -DCMAKE_BUILD_TYPE=Debug -DALPACA_MARKETS_ENABLE_CLANG_TIDY=ON \
 		-DALPACA_MARKETS_BUILD_TESTS=OFF -DALPACA_MARKETS_BUILD_EXAMPLES=OFF $(CMAKE_ARGS)
+
+tidy: configure-tidy
 	cmake --build build-tidy --parallel $(NPROC)
 
 bench:

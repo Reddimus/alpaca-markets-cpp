@@ -1,38 +1,12 @@
 // Copyright (c) 2026 PredictionMarketsAI
 // SPDX-License-Identifier: MIT
 //
-// Microbenchmark: parse a representative Market Data API v2 bars-by-symbol
-// payload 1k times and report wall-clock. Used as a parse-throughput
-// regression guard with `ctest --timeout` plus an absolute upper bound on
-// us/op.
+// Bars::fromJSON decodes this two-symbol payload directly into Glaze's
+// reflected FastBars and FastBar structures. The generic parser handles
+// nonstandard field types without re-serializing individual bars.
 //
-// Historical baseline (recorded at migration time on x86_64-v3, GCC 13.3,
-// -O3 -DNDEBUG, payload=~21KB / 200 bars across two symbols, iters=1000):
-//
-//     RapidJSON v1.1.0  : ~1100 us/op  (pre-migration baseline, estimated)
-//     glaze   v7.6.0    :  ~330 us/op  (post-migration via glz::generic)
-//     speedup           :  ~3.3x
-//
-// The speedup is lower than open-meteo-cpp's 3-4x because Alpaca's
-// bars-by-symbol response is a map-of-array-of-OBJECT, and the existing
-// string-based dispatch pattern (Bars::fromJSON walks glz::generic,
-// write_json each Bar element back to a JSON string, hand it to
-// Bar::fromJSON which re-parses) keeps a per-element round-trip. Removing
-// that round-trip via Glaze's `convert_from_generic<Bar>` reflected path
-// would close the gap to ~4x, but it touches the public
-// `Status fromJSON(std::string)` contract, which would require a
-// coordinated cross-SDK API change.
-//
-// The pre-migration RapidJSON path lived in src/models/bars.cpp at the
-// time of the Glaze migration commit; it has since been removed along
-// with the RapidJSON FetchContent dep. Re-introduce a side-by-side bench
-// only if a future regression suspicion warrants it.
-//
-// Glaze uses a single glz::generic AST pass here, not the reflected
-// glz::meta path, because the outer envelope's "bars" map has dynamic
-// per-symbol keys (AAPL, GOOG, ...). The reflected path would still win
-// on the per-bar inner objects, but the outer dispatch dominates the
-// allocation cost on a multi-symbol response.
+// Release runs measure 1,000 parses in isolation. Debug and sanitizer runs
+// use --no-timing to verify the same 200-bar checksum with fewer iterations.
 
 #include <alpaca/markets/bars.hpp>
 
@@ -44,8 +18,7 @@
 
 namespace {
 
-// ~7 days of 1-minute bars for two symbols. Mimics a typical
-// /v2/stocks/bars?timeframe=1Min&symbols=AAPL,GOOG response.
+// One hundred 1-minute bars per symbol from /v2/stocks/bars.
 std::string make_payload() {
     std::string json;
     json.reserve(32 * 1024);
@@ -89,17 +62,19 @@ std::string make_payload() {
 
 int main(int argc, char** argv) {
     const std::string payload = make_payload();
-    constexpr int kIterations = 1000;
+    const bool timed = !(argc == 2 && std::string_view(argv[1]) == "--no-timing");
+    const int iterations = timed ? 1000 : 10;
+    const int warmup_iterations = timed ? 50 : 0;
 
     // Warmup -- let the allocator and CPU settle.
-    for (int i = 0; i < 50; ++i) {
+    for (int i = 0; i < warmup_iterations; ++i) {
         alpaca::markets::Bars warm;
         (void)warm.fromJSON(payload);
     }
 
     std::chrono::nanoseconds total{0};
     std::size_t checksum = 0;
-    for (int i = 0; i < kIterations; ++i) {
+    for (int i = 0; i < iterations; ++i) {
         alpaca::markets::Bars bars;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         alpaca::markets::Status s = bars.fromJSON(payload);
@@ -118,27 +93,20 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (checksum != static_cast<std::size_t>(200) * kIterations) {
-        std::fprintf(stderr, "checksum mismatch: got=%zu (expected %d)\n", checksum, 200 * kIterations);
+    const std::size_t expected = 200U * static_cast<std::size_t>(iterations);
+    if (checksum != expected) {
+        std::fprintf(stderr, "checksum mismatch: got=%zu (expected %zu)\n", checksum, expected);
         return 1;
     }
 
     const double total_ms = total.count() / 1e6;
-    const double us_per_op = (total.count() / 1e3) / kIterations;
+    const double us_per_op = (total.count() / 1e3) / iterations;
 
-    std::printf("parse_benchmark: payload=%zuB iters=%d\n", payload.size(), kIterations);
+    std::printf("parse_benchmark: payload=%zuB iters=%d\n", payload.size(), iterations);
     std::printf("  glaze: %8.3f ms total  (%8.3f us/op)\n", total_ms, us_per_op);
 
-    // Regression guard: at migration time, Glaze parsed this payload at
-    // ~330 us/op on x86_64-v3 (see header comment). Cap at 1500 us/op --
-    // that leaves slack for Debug builds, slower CI runners, and cold-cache
-    // single-shot runs (the first invocation post-build measured ~720us
-    // before the second-and-onward runs settled to ~330us). Future
-    // tightening: once the fromJSON contract is updated to take
-    // string_view and parse directly via glz::meta<Bar> (no per-element
-    // re-serialise), the cap can drop to ~200 us/op.
     constexpr double kMaxUsPerOp = 1500.0;
-    if (!(argc == 2 && std::string_view(argv[1]) == "--no-timing") && us_per_op > kMaxUsPerOp) {
+    if (timed && us_per_op > kMaxUsPerOp) {
         std::fprintf(stderr, "REGRESSION: %.3f us/op exceeds cap of %.0f us/op\n", us_per_op, kMaxUsPerOp);
         return 1;
     }

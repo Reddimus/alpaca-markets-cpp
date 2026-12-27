@@ -8,6 +8,12 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,7 +27,9 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -86,6 +94,29 @@ private:
     std::string previous_;
 };
 
+std::filesystem::path createTlsDirectory() {
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
+    const pid_t pid = getpid();
+#endif
+    static std::atomic<unsigned> next_id{0};
+    const std::filesystem::path base = std::filesystem::temp_directory_path();
+    const std::string prefix = "alpaca-ws-tls-" + std::to_string(pid) + "-";
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const unsigned id = next_id.fetch_add(1, std::memory_order_relaxed);
+        const std::filesystem::path candidate = base / (prefix + std::to_string(id));
+        std::error_code error;
+        if (std::filesystem::create_directory(candidate, error)) {
+            return candidate;
+        }
+        if (error && error != std::errc::file_exists) {
+            throw std::filesystem::filesystem_error("create TLS directory", candidate, error);
+        }
+    }
+    throw std::runtime_error("Could not allocate a unique loopback TLS directory");
+}
+
 class LoopbackWsServer {
 public:
     using OnMessage = std::function<std::vector<std::string>(const std::string& incoming)>;
@@ -95,7 +126,8 @@ public:
         : on_connect_(std::move(on_connect_frames)),
           on_message_(std::move(on_message)),
           use_tls_(use_tls),
-          san_value_(std::move(san_value)) {
+          san_value_(std::move(san_value)),
+          temp_dir_(use_tls ? createTlsDirectory() : std::filesystem::path{}) {
         protocols_[0] = lws_protocols{"test-ws", &LoopbackWsServer::callback, 0, 65536, 0, nullptr, 0};
         protocols_[1] = lws_protocols{nullptr, nullptr, 0, 0, 0, nullptr, 0};
 
@@ -250,10 +282,6 @@ private:
     }
 
     void createCaAndLeafCert() {
-        const std::filesystem::path base = std::filesystem::temp_directory_path();
-        temp_dir_ =
-            base / ("alpaca-ws-tls-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(temp_dir_);
         ca_path_ = (temp_dir_ / "ca.pem").string();
         cert_path_ = (temp_dir_ / "cert.pem").string();
         key_path_ = (temp_dir_ / "key.pem").string();
