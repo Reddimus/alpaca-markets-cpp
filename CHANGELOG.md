@@ -6,13 +6,13 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-26
+## [0.3.1] - 2026-12-27
 
 ### Fixed
 
 - **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
   - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
-  - Defer joining workers retired from stream callbacks and reap exited workers non-blockingly using OS-level exit checks without a background thread, retaining each pool across teardown so shutdown cannot hit a destroyed pool; decouple `stop()` from lifecycle joining so a worker thread-local destructor calling `stop()` cannot deadlock, and preserve join ownership for active external `start()`, `stop()`, and `wait()` callers when a callback destroys or move-assigns the client.
+  - Defer joining workers retired from stream callbacks and reap exited workers non-blockingly using OS-level exit checks without a background thread, retaining each pool across teardown so shutdown cannot hit a destroyed pool; decouple `stop()` from lifecycle joining so a worker thread-local destructor calling `stop()` cannot deadlock, and preserve generation-scoped join ownership for active external `start()`, `stop()`, and `wait()` callers when a callback destroys or move-assigns the client.
   - Emit startup connection errors (excluding handshake timeouts) before `start()` returns and deliver rejected trading authorization replies to `onTradingReply` before stopping.
   - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
   - Serialize shutdown with worker launch so a concurrent start cannot lose cancellation. Keep `wait()` and failed handshake cleanup tied to the original worker.

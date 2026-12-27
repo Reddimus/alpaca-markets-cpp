@@ -468,7 +468,11 @@ struct Client::Impl {
         cleanseTxQueueLocked();
         if (service_thread.joinable()) {
             if (service_thread.isCurrentThread()) {
-                service_thread.detach();
+                if (retired_services) {
+                    retired_services->adopt(std::move(service_thread));
+                } else {
+                    service_thread.detach();
+                }
             } else {
                 try {
                     service_thread.join();
@@ -1349,14 +1353,15 @@ struct Client::Impl {
 
     static std::shared_ptr<RetiredServices> retiredServices() { return RetiredServices::shared(); }
 
-    struct WaiterGuard {
-        explicit WaiterGuard(Impl& target) : self(target) {
-            const std::lock_guard<std::mutex> lock(self.mutex);
-            ++self.external_waiters;
-        }
+    [[nodiscard]] bool hasActiveWaiterLocked(std::uint64_t target) const noexcept {
+        return std::find(active_waiters.begin(), active_waiters.end(), target) != active_waiters.end();
+    }
 
-        // Caller must already hold target.mutex.
-        WaiterGuard(Impl& target, std::adopt_lock_t /*tag*/) noexcept : self(target) { ++self.external_waiters; }
+    struct WaiterGuard {
+        // Caller must hold target.mutex with capacity reserved in active_waiters.
+        WaiterGuard(Impl& target, std::uint64_t gen, std::adopt_lock_t /*tag*/) : self(target), target_gen(gen) {
+            self.active_waiters.push_back(target_gen);
+        }
 
         WaiterGuard(const WaiterGuard&) = delete;
         WaiterGuard& operator=(const WaiterGuard&) = delete;
@@ -1367,14 +1372,17 @@ struct Client::Impl {
             bool should_join = false;
             {
                 const std::lock_guard<std::mutex> lock(self.mutex);
-                if (self.external_waiters > 0) {
-                    --self.external_waiters;
+                const std::vector<std::uint64_t>::iterator it =
+                    std::find(self.active_waiters.begin(), self.active_waiters.end(), target_gen);
+                if (it != self.active_waiters.end()) {
+                    self.active_waiters.erase(it);
                 }
-                should_join = self.retired && self.external_waiters == 0 && !on_service_thread;
+                should_join = self.retired && self.generation == target_gen &&
+                              !self.hasActiveWaiterLocked(target_gen) && !on_service_thread;
             }
             if (should_join) {
                 const std::lock_guard<std::mutex> life_lock(self.lifecycle_mutex);
-                if (self.service_thread.joinable()) {
+                if (self.generation == target_gen && self.service_thread.joinable()) {
                     try {
                         self.service_thread.join();
                     } catch (...) {  // NOLINT(bugprone-empty-catch): destructor cannot propagate exceptions
@@ -1385,10 +1393,10 @@ struct Client::Impl {
         }
 
         Impl& self;
+        std::uint64_t target_gen;
     };
 
     void waitForService(std::uint64_t target) {
-        const WaiterGuard waiter_guard(*this);
         {
             std::unique_lock<std::mutex> lock(mutex);
             cv.wait(lock, [&]() { return !running || generation != target; });
@@ -1401,9 +1409,6 @@ struct Client::Impl {
 
     void stopImpl(bool wait_for_exit) {
         std::optional<WaiterGuard> waiter_guard;
-        if (wait_for_exit) {
-            waiter_guard.emplace(*this);
-        }
         std::uint64_t target = 0;
         {
             // Keep stop() decoupled from lifecycle_mutex so a worker's thread_local
@@ -1411,6 +1416,10 @@ struct Client::Impl {
             const std::lock_guard<std::mutex> lock(mutex);
             stop_requested = true;
             target = generation;
+            if (wait_for_exit) {
+                active_waiters.reserve(active_waiters.size() + 1U);
+                waiter_guard.emplace(*this, target, std::adopt_lock);
+            }
         }
         cancelService();
         if (wait_for_exit) {
@@ -1442,7 +1451,7 @@ struct Client::Impl {
 
     Callbacks callbacks;
     bool retired = false;
-    std::size_t external_waiters = 0;
+    std::vector<std::uint64_t> active_waiters;
 
     std::mutex cancel_mutex;
     lws_context* cancel_context = nullptr;
@@ -1480,7 +1489,7 @@ void Client::releaseImpl() noexcept {
                 std::shared_ptr<Impl::RetiredServices> pool;
                 {
                     const std::lock_guard<std::mutex> state_lock(impl_->mutex);
-                    if (impl_->external_waiters == 0 && impl_->service_thread.joinable()) {
+                    if (!impl_->hasActiveWaiterLocked(impl_->generation) && impl_->service_thread.joinable()) {
                         worker = std::move(impl_->service_thread);
                         pool = impl_->retired_services;
                     }
@@ -1603,6 +1612,7 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
             shared->retired_services = shared_retired;
+            shared->active_waiters.reserve(shared->active_waiters.size() + 1U);
             shared->service_thread = Impl::WorkerThread([shared, url = *parsed]() mutable {
                 Impl::on_service_thread = true;
                 shared->serviceLoop(url);
@@ -1610,7 +1620,7 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
             });
             shared->running = true;
             ++shared->generation;
-            waiter_guard.emplace(*shared, std::adopt_lock);
+            waiter_guard.emplace(*shared, shared->generation, std::adopt_lock);
         }
     }
     if (publication_lock.owns_lock()) {
@@ -1649,11 +1659,13 @@ void Client::wait() {
     if (!shared || Impl::on_service_thread) {
         return;
     }
-    const Impl::WaiterGuard waiter_guard(*shared);
+    std::optional<Impl::WaiterGuard> waiter_guard;
     std::uint64_t generation = 0;
     {
         const std::lock_guard<std::mutex> lock(shared->mutex);
         generation = shared->generation;
+        shared->active_waiters.reserve(shared->active_waiters.size() + 1U);
+        waiter_guard.emplace(*shared, generation, std::adopt_lock);
     }
     shared->waitForService(generation);
 }

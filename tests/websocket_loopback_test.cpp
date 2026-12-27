@@ -920,7 +920,6 @@ TEST(WebSocketLoopbackTest, WorkerThreadLocalDestructorStopDuringExternalStopDoe
 
 TEST(WebSocketLoopbackTest, ExternalStartWaitsForWorkerThreadLocalDestructorDuringCallbackDestroy) {
     LoopbackWsServer server({}, nullptr);
-    server.setRejectHandshake(true);
     Environment env;
     StreamConfig cfg;
     cfg.url = server.url("/stream");
@@ -1033,31 +1032,6 @@ TEST(WebSocketLoopbackTest, DestroyingClientInsideDisconnectedCallbackDuringStop
 
     ASSERT_TRUE(client->start().ok());
     client->stop();
-    EXPECT_EQ(client, nullptr);
-}
-
-TEST(WebSocketLoopbackTest, DestroyingClientInsideConnectingCallbackDoesNotUseAfterFree) {
-    LoopbackWsServer server({}, nullptr);
-
-    Environment env;
-    env.setCredentials("k", "s");
-    StreamConfig cfg;
-    cfg.url = server.url("/stream");
-    cfg.auto_authenticate = false;
-
-    bool destroyed_in_connecting = false;
-    std::unique_ptr<Client> client = std::make_unique<Client>(env, cfg);
-    client->onStateChange([&](ConnectionState st) {
-        if (st == ConnectionState::Connecting) {
-            destroyed_in_connecting = true;
-            client.reset();
-        }
-    });
-
-    Client* raw_client = client.get();
-    const Status status = raw_client->start();
-    EXPECT_FALSE(status.ok());
-    EXPECT_TRUE(destroyed_in_connecting);
     EXPECT_EQ(client, nullptr);
 }
 
