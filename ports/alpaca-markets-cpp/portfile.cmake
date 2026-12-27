@@ -4,7 +4,7 @@ vcpkg_from_github(
     OUT_SOURCE_PATH source_path
     REPO Reddimus/alpaca-markets-cpp
     REF "v${VERSION}"
-    SHA512 a1fe1565e90ee17c5ca623d02e064ac8e03ccba7cd11221be69bc9eb1d85ea9617bbe210ecc641d67e36b9b0fcc80268b83f91a44d5e981baa051447aa3168c5
+    SHA512 97f9fff45606c3d8ca09d72b632fd0a715bbefcf25bfc9440e8b4bf80b9093bfbb5dd693e84ab3d8b88d1424cb83266d550cb546b3eca52fcc289e42bf029663
 )
 
 vcpkg_from_github(

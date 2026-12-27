@@ -133,7 +133,7 @@ include(FetchContent)
 FetchContent_Declare(
     alpaca_cpp
     GIT_REPOSITORY https://github.com/Reddimus/alpaca-markets-cpp.git
-    GIT_TAG v0.3.0
+    GIT_TAG v0.3.1
 )
 FetchContent_MakeAvailable(alpaca_cpp)
 target_link_libraries(your_target PRIVATE alpaca::markets)
