@@ -545,10 +545,14 @@ struct Client::Impl {
             } catch (const std::exception& ex) {
                 if (settle_on_throw) {
                     handleCallbackException(ex.what(), allow_error_callback);
+                } else {
+                    requestStopInternal();
                 }
             } catch (...) {
                 if (settle_on_throw) {
                     handleCallbackException(nullptr, allow_error_callback);
+                } else {
+                    requestStopInternal();
                 }
             }
         }
@@ -576,7 +580,7 @@ struct Client::Impl {
         }
     }
 
-    void emitError(const Status& err) noexcept { dispatch(callbacks.error, err, false); }
+    void emitError(const Status& err) noexcept { dispatch(callbacks.error, err, false, false); }
 
     void handleCallbackException(const char* detail, bool emit_error_callback) noexcept {
         try {
@@ -584,7 +588,7 @@ struct Client::Impl {
                                     ? std::string("WebSocket callback threw exception: ") + detail
                                     : std::string("WebSocket callback threw unknown exception"));
             if (emit_error_callback) {
-                dispatch(callbacks.error, err, false, false);
+                emitError(err);
             }
             settleConnect(err);
             requestStopInternal();
@@ -845,12 +849,16 @@ struct Client::Impl {
                         return -1;
                     }
                     if (!next_msg.empty()) {
+                        struct CleanseGuard {
+                            std::string& text;
+                            ~CleanseGuard() noexcept { cleanseText(text); }
+                        };
+                        const CleanseGuard cleanse_next{next_msg};
                         std::vector<unsigned char> wire(LWS_PRE + next_msg.size());
                         std::memcpy(wire.data() + LWS_PRE, next_msg.data(), next_msg.size());
                         const int written = lws_write(wsi, wire.data() + LWS_PRE, next_msg.size(), LWS_WRITE_TEXT);
                         const std::size_t expected = next_msg.size();
                         OPENSSL_cleanse(wire.data(), wire.size());
-                        cleanseText(next_msg);
                         if (written < 0 || static_cast<std::size_t>(written) < expected) {
                             const Status err(1, "WebSocket write failed");
                             self->emitError(err);
@@ -1022,9 +1030,13 @@ struct Client::Impl {
             }
         };
         const FinishGuard guard{*this};
-        settleConnect(Status(1, "WebSocket service exited before connection"));
         {
             const std::lock_guard<std::mutex> lock(mutex);
+            if (!connect_settled) {
+                connect_status = std::move(fallback_exit_error);
+                connect_settled = true;
+                cv.notify_all();
+            }
             cleanseTxQueueLocked();
         }
         setState(ConnectionState::Disconnected);
@@ -1554,6 +1566,7 @@ struct Client::Impl {
     bool connect_settled = false;
     Status connect_status;
     Status fallback_callback_error{1, "WebSocket callback threw exception"};
+    Status fallback_exit_error{1, "WebSocket service exited before connection"};
     std::deque<std::string> tx_queue;
 
     Callbacks callbacks;
@@ -1712,6 +1725,7 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
                 shared->connect_settled = false;
                 shared->connect_status = Status();
                 shared->fallback_callback_error = Status(1, "WebSocket callback threw exception");
+                shared->fallback_exit_error = Status(1, "WebSocket service exited before connection");
                 shared->cleanseTxQueueLocked();
                 shared->sent_data_auth = false;
                 shared->rx_buffer.clear();

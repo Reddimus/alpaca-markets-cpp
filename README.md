@@ -194,7 +194,7 @@ Legacy `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `APCA_API_BASE_URL`, and `APCA_
 | **Trading v2** | Account, configurations, activities, orders (`OrderRequest` whole/fractional/`$1.00` notional/crypto/bracket/OTO/OCO/options `position_intent`, replace, cancel), positions (full/partial close, option exercise), assets, clock, calendar, watchlists, portfolio history, announcements, option contracts |
 | **Market Data v2** | Stock bars, latest/historical single & multi-symbol trades/quotes/bars, snapshots, auctions, news (`v1beta1`), corporate actions (`v1beta1`) |
 | **Crypto v1beta3** | Latest & historical trades, quotes, bars, snapshots, and L2 orderbooks (`US` & `Global` feeds) |
-| **WebSockets** | Trading Updates (`authenticate` + `listen` for `trade_updates`/`account_updates`) and Market Data v2 / Crypto v1beta3 / Options v1beta1 (`kOptionDataStreamURLIndicative`, `kOptionDataStreamURLOPRA`) (`auth` + `subscribe`/`unsubscribe` for `trades`/`quotes`/`bars`) |
+| **WebSockets** | JSON streaming for Trading Updates (`authenticate` + `listen` for `trade_updates`/`account_updates`) and Market Data v2 / Crypto v1beta3 (`auth` + `subscribe`/`unsubscribe` for `trades`/`quotes`/`bars`). Option stream URL constants (`kOptionDataStreamURLIndicative`, `kOptionDataStreamURLOPRA`) are exported, though binary MessagePack decoding required by live option streams is not yet implemented. |
 
 ### Scope and non-goals
 

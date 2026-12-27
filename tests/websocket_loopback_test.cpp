@@ -987,14 +987,29 @@ TEST(WebSocketLoopbackTest, StartupConnectionErrorDeliversOnErrorBeforeStartRetu
     cfg.auto_authenticate = false;
     cfg.connect_timeout = std::chrono::seconds{2};
 
-    for (int attempt = 0; attempt < 10; ++attempt) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
         std::atomic<int> errors{0};
         Client client(env, cfg);
-        client.onError([&](const Status&) { errors.fetch_add(1); });
+        client.onError([&](const Status&) { errors.fetch_add(1, std::memory_order_acq_rel); });
         const Status status = client.start();
         EXPECT_FALSE(status.ok());
-        EXPECT_GE(errors.load(), 1) << "attempt " << attempt;
+        EXPECT_EQ(errors.load(std::memory_order_acquire), 1) << "attempt " << attempt;
     }
+
+    // Throwing onError must not overwrite the original handshake transport failure.
+    std::atomic<int> throwing_errors{0};
+    Client throwing_client(env, cfg);
+    throwing_client.onError([&](const Status&) {
+        throwing_errors.fetch_add(1, std::memory_order_acq_rel);
+        throw std::runtime_error("error callback boom");
+    });
+    const Status status = throwing_client.start();
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.getMessage().find("WebSocket connection failed"), std::string::npos) << status.getMessage();
+    EXPECT_EQ(status.getMessage().find("error callback boom"), std::string::npos) << status.getMessage();
+    EXPECT_EQ(throwing_errors.load(std::memory_order_acquire), 1);
+    EXPECT_FALSE(throwing_client.isRunning());
+    EXPECT_EQ(throwing_client.state(), ConnectionState::Disconnected);
 }
 
 TEST(WebSocketLoopbackTest, StartInsideDisconnectedCallbackIsRejectedDuringStop) {
@@ -1057,12 +1072,16 @@ TEST(WebSocketLoopbackTest, ThrowingStateAndErrorCallbacksFailCleanlyWithoutTerm
     EXPECT_FALSE(connecting_status.ok());
     EXPECT_NE(connecting_status.getMessage().find("connecting callback boom"), std::string::npos)
         << connecting_status.getMessage();
-    EXPECT_GE(errors.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(errors.load(std::memory_order_acquire), 1);
     EXPECT_FALSE(client.isRunning());
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
 
     // Subcase 2: Connected callback throws AND error callback throws; no terminate or recursion.
-    client.onError([](const Status&) { throw std::runtime_error("error callback boom"); });
+    std::atomic<int> sub2_errors{0};
+    client.onError([&](const Status&) {
+        sub2_errors.fetch_add(1, std::memory_order_acq_rel);
+        throw std::runtime_error("error callback boom");
+    });
     client.onStateChange([](ConnectionState st) {
         if (st == ConnectionState::Connected) {
             throw std::runtime_error("connected callback boom");
@@ -1072,6 +1091,7 @@ TEST(WebSocketLoopbackTest, ThrowingStateAndErrorCallbacksFailCleanlyWithoutTerm
     EXPECT_FALSE(connected_status.ok());
     EXPECT_NE(connected_status.getMessage().find("connected callback boom"), std::string::npos)
         << connected_status.getMessage();
+    EXPECT_EQ(sub2_errors.load(std::memory_order_acquire), 1);
     EXPECT_FALSE(client.isRunning());
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
 
