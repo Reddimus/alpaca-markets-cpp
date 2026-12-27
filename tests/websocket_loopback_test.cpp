@@ -860,29 +860,100 @@ TEST(WebSocketLoopbackTest, ReleasingOldCallbackCannotStopMoveReplacement) {
     EXPECT_FALSE(source.isRunning());
 }
 
-TEST(WebSocketLoopbackTest, StopInsideDisconnectedCallbackDoesNotDeadlock) {
+TEST(WebSocketLoopbackTest, WorkerThreadLocalDestructorStopDuringExternalStopDoesNotDeadlock) {
     LoopbackWsServer server({}, nullptr);
-
     Environment env;
-    env.setCredentials("k", "s");
     StreamConfig cfg;
-    cfg.url = server.url("/stream");
+    cfg.url = server.url();
     cfg.auto_authenticate = false;
-    bool stopped_on_disconnect = false;
+
+    std::promise<void> tls_destroyed;
+    std::future<void> tls_destroyed_future = tls_destroyed.get_future();
+    std::atomic<bool> installed{false};
+    struct StopOnThreadExit {
+        Client* client{nullptr};
+        std::promise<void>* signal{nullptr};
+        ~StopOnThreadExit() {
+            if (client != nullptr) {
+                client->stop();
+            }
+            if (signal != nullptr) {
+                signal->set_value();
+            }
+        }
+    };
 
     Client client(env, cfg);
-    client.onStateChange([&](ConnectionState st) {
-        if (st == ConnectionState::Disconnected) {
-            stopped_on_disconnect = true;
-            client.stop();
+    client.onStateChange([&](ConnectionState state) {
+        if (state == ConnectionState::Connected && !installed.exchange(true)) {
+            thread_local StopOnThreadExit guard;
+            guard.client = &client;
+            guard.signal = &tls_destroyed;
         }
     });
 
     ASSERT_TRUE(client.start().ok());
-    client.stop();
-    EXPECT_TRUE(stopped_on_disconnect);
+    std::future<void> stop_done = std::async(std::launch::async, [&] { client.stop(); });
+    ASSERT_EQ(stop_done.wait_for(std::chrono::seconds{5}), std::future_status::ready);
+    EXPECT_EQ(tls_destroyed_future.wait_for(std::chrono::seconds{5}), std::future_status::ready);
     EXPECT_FALSE(client.isRunning());
     EXPECT_EQ(client.state(), ConnectionState::Disconnected);
+}
+
+TEST(WebSocketLoopbackTest, RejectedTradingAuthorizationDeliversErrorAndReply) {
+    LoopbackWsServer server({R"({"stream":"authorization","data":{"status":"unauthorized"}})"}, nullptr);
+    Environment env;
+    env.setCredentials("k", "s");
+    StreamConfig cfg;
+    cfg.mode = StreamMode::TradingUpdates;
+    cfg.url = server.url("/stream");
+    cfg.auto_authenticate = true;
+
+    std::atomic<int> error_count{0};
+    std::atomic<int> reply_count{0};
+    Client client(env, cfg);
+    client.onError([&](const Status& err) {
+        if (err.getMessage().find("authentication rejected") != std::string::npos) {
+            error_count.fetch_add(1);
+        }
+    });
+    client.onTradingReply([&](const Reply& reply) {
+        if (reply.reply_type == ReplyType::Authorization) {
+            reply_count.fetch_add(1);
+        }
+    });
+
+    ASSERT_TRUE(client.start().ok());
+    const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (client.isRunning() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    client.stop();
+    EXPECT_EQ(error_count.load(), 1);
+    EXPECT_EQ(reply_count.load(), 1);
+    EXPECT_FALSE(client.isRunning());
+}
+
+TEST(WebSocketLoopbackTest, StartupConnectionErrorDeliversOnErrorBeforeStartReturns) {
+    std::string closed_url;
+    {
+        LoopbackWsServer server({}, nullptr);
+        closed_url = server.url("/stream");
+    }
+    Environment env;
+    StreamConfig cfg;
+    cfg.url = closed_url;
+    cfg.auto_authenticate = false;
+    cfg.connect_timeout = std::chrono::seconds{2};
+
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        std::atomic<int> errors{0};
+        Client client(env, cfg);
+        client.onError([&](const Status&) { errors.fetch_add(1); });
+        const Status status = client.start();
+        EXPECT_FALSE(status.ok());
+        EXPECT_GE(errors.load(), 1) << "attempt " << attempt;
+    }
 }
 
 TEST(WebSocketLoopbackTest, StartInsideDisconnectedCallbackIsRejectedDuringStop) {

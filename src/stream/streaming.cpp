@@ -17,15 +17,35 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) && defined(__GLIBC__) && defined(_GNU_SOURCE)
+#include <pthread.h>
+#define ALPACA_USE_PTHREAD_TRYJOIN 1
+#else
+#define ALPACA_USE_PTHREAD_TRYJOIN 0
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "../detail/model_parse.hpp"
 #include "lws_tls_backend.hpp"
@@ -436,10 +456,14 @@ struct Client::Impl {
     ~Impl() noexcept {
         cleanseTxQueueLocked();
         if (service_thread.joinable()) {
-            if (service_thread.get_id() == std::this_thread::get_id()) {
+            if (service_thread.isCurrentThread()) {
                 service_thread.detach();
             } else {
-                service_thread.join();
+                try {
+                    service_thread.join();
+                } catch (...) {  // NOLINT(bugprone-empty-catch): destructor cannot throw
+                    service_thread.detach();
+                }
             }
         }
     }
@@ -556,6 +580,7 @@ struct Client::Impl {
         {
             const std::lock_guard<std::mutex> lock(mutex);
             if (stop_requested || tx_queue.size() >= kMaxTxQueueSize) {
+                cleanseText(payload);
                 return;
             }
             tx_queue.push_back(std::move(payload));
@@ -592,13 +617,14 @@ struct Client::Impl {
                 }
                 if (!authorized) {
                     emitError(Status(1, "Trading stream authentication rejected"));
+                    dispatch(callbacks.reply, reply);
                     requestStopInternal();
-                } else {
-                    setState(ConnectionState::Authenticated);
-                    if (config.auto_authenticate && !config.trading_streams.empty()) {
-                        const MessageGenerator gen;
-                        enqueueTextFromService(gen.listen(config.trading_streams));
-                    }
+                    return;
+                }
+                setState(ConnectionState::Authenticated);
+                if (config.auto_authenticate && !config.trading_streams.empty()) {
+                    const MessageGenerator gen;
+                    enqueueTextFromService(gen.listen(config.trading_streams));
                 }
             }
             dispatch(callbacks.reply, reply);
@@ -669,6 +695,15 @@ struct Client::Impl {
 
         switch (reason) {
             case LWS_CALLBACK_CLIENT_ESTABLISHED: {
+                bool stopping = false;
+                {
+                    const std::lock_guard<std::mutex> lock(self->mutex);
+                    stopping = self->stop_requested;
+                }
+                if (stopping) {
+                    self->settleConnect(Status(1, "WebSocket client stopped while connecting"));
+                    return -1;
+                }
                 self->active_wsi = wsi;
                 self->setState(ConnectionState::Connected);
                 self->settleConnect(Status());
@@ -692,8 +727,8 @@ struct Client::Impl {
                     (in != nullptr && len > 0) ? std::string(static_cast<const char*>(in), len) : "connection error";
                 const Status err(1, "WebSocket connection failed: " + detail);
                 self->active_wsi = nullptr;
-                self->settleConnect(err);
                 self->emitError(err);
+                self->settleConnect(err);
                 self->requestStopInternal();
                 return -1;
             }
@@ -787,6 +822,9 @@ struct Client::Impl {
 
     void serviceLoop(const ParsedWebSocketUrl& parsed) {
         on_service_thread = true;
+        // Register library cleanup before callbacks can retire a worker.
+        keepOpenSslInitialized();
+        (void)retiredServices();
         bool already_stopped = false;
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -797,8 +835,6 @@ struct Client::Impl {
             return;
         }
 
-        // Register library cleanup before callbacks can retire a worker.
-        keepOpenSslInitialized();
         setState(ConnectionState::Connecting);
         {
             const std::lock_guard<std::mutex> lock(mutex);
@@ -820,8 +856,8 @@ struct Client::Impl {
         lws_context* ctx = lws_create_context(&info);
         if (ctx == nullptr) {
             const Status err(1, "Failed to create libwebsockets context");
-            settleConnect(err);
             emitError(err);
+            settleConnect(err);
             finishService();
             return;
         }
@@ -849,8 +885,8 @@ struct Client::Impl {
 
         if (lws_client_connect_via_info(&ccinfo) == nullptr) {
             const Status err(1, "Failed to initiate WebSocket connection");
-            settleConnect(err);
             emitError(err);
+            settleConnect(err);
             {
                 const std::lock_guard<std::mutex> lock(cancel_mutex);
                 cancel_context = nullptr;
@@ -913,65 +949,276 @@ struct Client::Impl {
         setState(ConnectionState::Disconnected);
     }
 
-    // Thread-local destructors can retire other clients after the worker has
-    // released its Impl. Only join a retired worker once those destructors finish.
-    struct ThreadExitSignal {
-        std::shared_ptr<std::atomic<bool>> finished;
-        ~ThreadExitSignal() noexcept {
-            if (finished) {
-                finished->store(true, std::memory_order_release);
+    // Move-only worker thread handle whose tryJoin() succeeds only after full
+    // OS-level thread exit (including TLS and pthread_key_t / FLS destructors).
+    class WorkerThread {
+    public:
+        WorkerThread() noexcept = default;
+
+        explicit WorkerThread(std::function<void()> task) {
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            std::unique_ptr<StartData> data = std::make_unique<StartData>(StartData{std::move(task)});
+            const int rc = pthread_create(&handle_, nullptr, &WorkerThread::startRoutine, data.get());
+            if (rc != 0) {
+                throw std::system_error(rc, std::generic_category(), "pthread_create failed");
+            }
+            const StartData* const transferred = data.release();
+            (void)transferred;
+            joinable_ = true;
+#else
+            thread_ = std::thread(std::move(task));
+#endif
+        }
+
+        WorkerThread(const WorkerThread&) = delete;
+        WorkerThread& operator=(const WorkerThread&) = delete;
+
+        WorkerThread(WorkerThread&& other) noexcept { moveFrom(std::move(other)); }
+
+        WorkerThread& operator=(WorkerThread&& other) noexcept {
+            if (this != &other) {
+                if (joinable()) {
+                    std::terminate();
+                }
+                moveFrom(std::move(other));
+            }
+            return *this;
+        }
+
+        ~WorkerThread() {
+            if (joinable()) {
+                std::terminate();
             }
         }
+
+        [[nodiscard]] bool joinable() const noexcept {
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            return joinable_;
+#else
+            return thread_.joinable();
+#endif
+        }
+
+        [[nodiscard]] bool isCurrentThread() const noexcept {
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            return joinable_ && pthread_equal(handle_, pthread_self()) != 0;
+#else
+            return thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
+#endif
+        }
+
+        [[nodiscard]] bool tryJoin() noexcept {
+            if (!joinable()) {
+                return true;
+            }
+            if (isCurrentThread()) {
+                return false;
+            }
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            const int rc = pthread_tryjoin_np(handle_, nullptr);
+            if (rc == 0) {
+                joinable_ = false;
+                handle_ = pthread_t{};
+                return true;
+            }
+            return false;
+#elif defined(_WIN32)
+            const DWORD wait_rc = WaitForSingleObject(static_cast<HANDLE>(thread_.native_handle()), 0);
+            if (wait_rc != WAIT_OBJECT_0) {
+                return false;
+            }
+            try {
+                thread_.join();
+                return true;
+            } catch (...) {  // NOLINT(bugprone-empty-catch): treat failed join as not yet reaped
+                return false;
+            }
+#else
+            return false;
+#endif
+        }
+
+        void join() {
+            if (!joinable()) {
+                throw std::system_error(std::make_error_code(std::errc::invalid_argument));
+            }
+            if (isCurrentThread()) {
+                throw std::system_error(std::make_error_code(std::errc::resource_deadlock_would_occur));
+            }
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            const int rc = pthread_join(handle_, nullptr);
+            if (rc != 0) {
+                throw std::system_error(rc, std::generic_category(), "pthread_join failed");
+            }
+            joinable_ = false;
+            handle_ = pthread_t{};
+#else
+            thread_.join();
+#endif
+        }
+
+        void detach() noexcept {
+            if (!joinable()) {
+                return;
+            }
+#if ALPACA_USE_PTHREAD_TRYJOIN
+            if (pthread_detach(handle_) == 0) {
+                joinable_ = false;
+                handle_ = pthread_t{};
+            }
+#else
+            try {
+                thread_.detach();
+            } catch (...) {  // NOLINT(bugprone-empty-catch): best-effort detach
+            }
+#endif
+        }
+
+    private:
+#if ALPACA_USE_PTHREAD_TRYJOIN
+        struct StartData {
+            std::function<void()> fn;
+        };
+
+        static void* startRoutine(void* arg) noexcept {
+            const std::unique_ptr<StartData> data(static_cast<StartData*>(arg));
+            try {
+                data->fn();
+            } catch (...) {
+                std::terminate();
+            }
+            return nullptr;
+        }
+
+        void moveFrom(WorkerThread&& other) noexcept {
+            handle_ = other.handle_;
+            joinable_ = other.joinable_;
+            other.handle_ = pthread_t{};
+            other.joinable_ = false;
+        }
+
+        pthread_t handle_{};
+        bool joinable_{false};
+#else
+        void moveFrom(WorkerThread&& other) noexcept { thread_ = std::move(other.thread_); }
+
+        std::thread thread_;
+#endif
     };
 
     struct RetiredServices {
-        struct Entry {
-            std::shared_ptr<std::atomic<bool>> finished;
-            std::thread worker;
-        };
-        std::mutex mutex;
-        std::vector<Entry> entries;
-
-        void adopt(Impl& client) {
-            (void)reap(false);
-            const std::lock_guard<std::mutex> lock(mutex);
-            entries.emplace_back(std::move(client.thread_finished), std::move(client.service_thread));
-        }
-
-        ~RetiredServices() {
-            while (reap(true)) {
-            }
-        }
-
-        bool reap(bool all) {
-            bool joined_any = false;
-            std::unique_lock<std::mutex> lock(mutex);
-            for (;;) {
-                const auto ready = std::find_if(entries.begin(), entries.end(), [all](const Entry& entry) {
-                    return all || (entry.worker.get_id() != std::this_thread::get_id() &&
-                                   (!entry.finished || entry.finished->load(std::memory_order_acquire)));
-                });
-                if (ready == entries.end()) {
-                    return joined_any;
+        static std::shared_ptr<RetiredServices> shared() {
+            struct Holder {
+                std::shared_ptr<RetiredServices> value{std::make_shared<RetiredServices>()};
+                ~Holder() noexcept {
+                    try {
+                        if (value) {
+                            (void)value->reap(true);
+                        }
+                    } catch (...) {  // NOLINT(bugprone-empty-catch): process exit cleanup
+                    }
                 }
-                std::thread worker = std::move(ready->worker);
-                entries.erase(ready);
-                lock.unlock();
-                if (worker.get_id() == std::this_thread::get_id()) {
+            };
+            static Holder holder;
+            return holder.value;
+        }
+
+        void adopt(WorkerThread worker) noexcept {
+            if (!worker.joinable()) {
+                return;
+            }
+            if (worker.tryJoin()) {
+                return;
+            }
+            try {
+                const std::lock_guard<std::mutex> lock(mutex);
+                if (exiting) {
                     worker.detach();
-                } else {
-                    worker.join();
-                    joined_any = true;
+                    return;
                 }
-                lock.lock();
+                std::size_t kept = 0;
+                for (std::size_t i = 0; i < entries.size(); ++i) {
+                    if (!entries[i].tryJoin()) {
+                        if (kept != i) {
+                            entries[kept] = std::move(entries[i]);
+                        }
+                        ++kept;
+                    }
+                }
+                entries.resize(kept);
+                entries.push_back(std::move(worker));
+            } catch (...) {  // NOLINT(bugprone-empty-catch): detach rather than terminate on OOM
+                if (worker.joinable()) {
+                    worker.detach();
+                }
             }
         }
+
+        ~RetiredServices() noexcept {
+            try {
+                (void)reap(true);
+            } catch (...) {  // NOLINT(bugprone-empty-catch): process exit cannot propagate exceptions
+            }
+        }
+
+        bool reap(bool mark_exiting = false) {
+            bool joined_any = false;
+            for (;;) {
+                std::vector<WorkerThread> batch;
+                {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    if (entries.empty()) {
+                        if (mark_exiting) {
+                            exiting = true;
+                        }
+                        return joined_any;
+                    }
+                    batch.swap(entries);
+                }
+                std::vector<WorkerThread> self_threads;
+                bool pass_joined = false;
+                for (WorkerThread& worker : batch) {
+                    if (!worker.joinable()) {
+                        continue;
+                    }
+                    if (worker.isCurrentThread()) {
+                        if (mark_exiting) {
+                            worker.detach();
+                        } else {
+                            self_threads.push_back(std::move(worker));
+                        }
+                    } else {
+                        try {
+                            worker.join();
+                            joined_any = true;
+                            pass_joined = true;
+                        } catch (...) {  // NOLINT(bugprone-empty-catch): continue reaping workers
+                            worker.detach();
+                        }
+                    }
+                }
+                if (!self_threads.empty()) {
+                    const std::lock_guard<std::mutex> lock(mutex);
+                    for (WorkerThread& self_worker : self_threads) {
+                        if (exiting) {
+                            self_worker.detach();
+                        } else {
+                            entries.push_back(std::move(self_worker));
+                        }
+                    }
+                    if (!pass_joined) {
+                        return joined_any;
+                    }
+                }
+            }
+        }
+
+        std::mutex mutex;
+        std::vector<WorkerThread> entries;
+        bool exiting{false};
     };
 
-    static RetiredServices& retiredServices() {
-        static RetiredServices services;
-        return services;
-    }
+    static std::shared_ptr<RetiredServices> retiredServices() { return RetiredServices::shared(); }
 
     void waitForService(std::uint64_t target) {
         {
@@ -987,11 +1234,13 @@ struct Client::Impl {
     void stopImpl(bool wait_for_exit) {
         std::uint64_t target = 0;
         {
-            // Serialize cancellation with launch, but never wait for a callback under this lock.
-            const std::lock_guard<std::mutex> life_lock(lifecycle_mutex);
-            requestStopInternal();
+            // Keep stop() decoupled from lifecycle_mutex so a worker's thread_local
+            // destructor calling stop() never deadlocks with an external join().
+            const std::lock_guard<std::mutex> lock(mutex);
+            stop_requested = true;
             target = generation;
         }
+        cancelService();
         if (wait_for_exit) {
             waitForService(target);
         }
@@ -1028,8 +1277,8 @@ struct Client::Impl {
     std::mutex start_mutex;
     std::mutex lifecycle_mutex;
     std::uint64_t generation = 0;
-    std::shared_ptr<std::atomic<bool>> thread_finished;
-    std::thread service_thread;
+    std::shared_ptr<RetiredServices> retired_services;
+    WorkerThread service_thread;
 };
 
 Client::Client(const Environment& environment, StreamConfig config)
@@ -1052,9 +1301,16 @@ void Client::releaseImpl() noexcept {
         }
         stop();
         if (Impl::on_service_thread) {
-            const std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
-            if (impl_->service_thread.joinable()) {
-                Impl::retiredServices().adopt(*impl_);
+            std::unique_lock<std::mutex> lock(impl_->lifecycle_mutex, std::try_to_lock);
+            if (lock.owns_lock() && impl_->service_thread.joinable()) {
+                Impl::WorkerThread worker = std::move(impl_->service_thread);
+                std::shared_ptr<Impl::RetiredServices> pool = impl_->retired_services;
+                lock.unlock();
+                if (pool) {
+                    pool->adopt(std::move(worker));
+                } else {
+                    worker.detach();
+                }
             }
         }
     } catch (...) {  // NOLINT(bugprone-empty-catch): release the client even if the thread join failed.
@@ -1157,12 +1413,10 @@ Status Client::startImpl(std::unique_lock<std::mutex> publication_lock) {
             shared->cleanseTxQueueLocked();
             shared->sent_data_auth = false;
             shared->rx_buffer.clear();
-            const std::shared_ptr<std::atomic<bool>> finished = std::make_shared<std::atomic<bool>>(false);
-            shared->thread_finished = finished;
-            shared->service_thread = std::thread([shared, url = *parsed, thread_exit = finished]() mutable {
+            keepOpenSslInitialized();
+            shared->retired_services = Impl::retiredServices();
+            shared->service_thread = Impl::WorkerThread([shared, url = *parsed]() mutable {
                 Impl::on_service_thread = true;
-                thread_local Impl::ThreadExitSignal exit_signal;
-                exit_signal.finished = std::move(thread_exit);
                 shared->serviceLoop(url);
                 shared.reset();
             });

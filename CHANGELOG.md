@@ -12,7 +12,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **WebSocket concurrency, callback ordering, and secret hygiene (`stream::Client`):**
   - Deliver all `onStateChange` transitions (`Connecting`, `Connected`, `Authenticated`, `Disconnecting`, `Disconnected`) sequentially on the service thread, eliminating cross-thread data races and out-of-order state callbacks during `start()` and `stop()`.
-  - Defer joining workers retired from stream callbacks until their thread-local destructors finish, including when a destructor closes another stream.
+  - Defer joining workers retired from stream callbacks and reap exited workers non-blockingly using OS-level exit checks without a background thread, retaining each pool across teardown so shutdown cannot hit a destroyed pool; decouple `stop()` from lifecycle joining so a worker thread-local destructor calling `stop()` cannot deadlock.
+  - Emit startup connection errors before `start()` returns and deliver rejected trading authorization replies to `onTradingReply` before stopping.
   - Keep the service state alive until `stop()` finishes and reject `start()` from a service callback before waiting on a concurrent join.
   - Serialize shutdown with worker launch so a concurrent start cannot lose cancellation. Keep `wait()` and failed handshake cleanup tied to the original worker.
   - Allow two stream callbacks to stop each other without waiting on each other's threads. Release pending callbacks before installing a replacement stream during move assignment.

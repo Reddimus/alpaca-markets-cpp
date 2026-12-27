@@ -194,18 +194,35 @@ TEST(EnvironmentConfigTest, SetTradingBaseURLUpdatesDerivedStreamUrlUnlessExplic
 TEST(EnvironmentConfigTest, EmptyEnvironmentVariablesAreTreatedAsUnset) {
     struct ScopedVar {
         const char* name;
+        bool had_value{false};
+        std::string previous;
         explicit ScopedVar(const char* n, const char* v) : name(n) {
 #if defined(_WIN32)
+            char* raw = nullptr;
+            std::size_t len = 0;
+            if (_dupenv_s(&raw, &len, name) == 0 && raw != nullptr) {
+                had_value = true;
+                previous = raw;
+                std::free(raw);
+            }
             (void)_putenv_s(name, v);
 #else
+            if (const char* existing = std::getenv(name); existing != nullptr) {
+                had_value = true;
+                previous = existing;
+            }
             (void)setenv(name, v, 1);
 #endif
         }
         ~ScopedVar() {
 #if defined(_WIN32)
-            (void)_putenv_s(name, "");
+            (void)_putenv_s(name, had_value ? previous.c_str() : "");
 #else
-            (void)unsetenv(name);
+            if (had_value) {
+                (void)setenv(name, previous.c_str(), 1);
+            } else {
+                (void)unsetenv(name);
+            }
 #endif
         }
     };
@@ -244,5 +261,8 @@ TEST(EnvironmentConfigTest, RejectsControlCharsInCredentialsBeforeNetworkIO) {
         const Expected<Account> res = client.v2().getAccount();
         ASSERT_FALSE(res.has_value());
         EXPECT_NE(res.error().getMessage().find("control characters"), std::string::npos);
+        const Expected<std::vector<Order>> cancel_res = client.v2().cancelOrders();
+        ASSERT_FALSE(cancel_res.has_value());
+        EXPECT_NE(cancel_res.error().getMessage().find("control characters"), std::string::npos);
     }
 }
